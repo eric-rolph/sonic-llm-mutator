@@ -1,6 +1,18 @@
 name: Evaluate Sonic Policy
 
 on:
+  push:
+    branches: [ master ]
+    paths:
+      - 'benchmark_policies.py'
+      - 'core/**'
+      - 'emulator/**'
+      - 'llm/**'
+      - 'main.py'
+      - 'tests/**'
+      - 'requirements*.txt'
+      - 'pyproject.toml'
+      - '.github/workflows/**'
   pull_request:
     branches: [ master ]
     paths:
@@ -13,6 +25,7 @@ on:
       - 'requirements*.txt'
       - 'pyproject.toml'
       - '.github/workflows/**'
+  workflow_dispatch:
 
 permissions:
   contents: read
