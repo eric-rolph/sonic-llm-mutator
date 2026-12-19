@@ -7,6 +7,8 @@ from core.evaluator import (
     LEVEL_CLEARED_BONUS,
     RING_WEIGHT,
     SCORE_WEIGHT,
+    SPEED_MIN_DISTANCE,
+    SPEED_MIN_FRAMES,
     SPEED_WEIGHT,
     calculate_fitness,
 )
@@ -63,7 +65,15 @@ class FitnessFormulaSyncTests(unittest.TestCase):
         self.assertEqual(components["completion"], COMPLETION_BONUS)
 
     def test_displayed_formula_mentions_each_weight(self):
-        for weight in (DISTANCE_WEIGHT, SPEED_WEIGHT, RING_WEIGHT, SCORE_WEIGHT, COMPLETION_BONUS):
+        for weight in (
+            DISTANCE_WEIGHT,
+            SPEED_WEIGHT,
+            SPEED_MIN_DISTANCE,
+            SPEED_MIN_FRAMES,
+            RING_WEIGHT,
+            SCORE_WEIGHT,
+            COMPLETION_BONUS,
+        ):
             self.assertIn(f"{weight:g}", FITNESS_FORMULA)
 
 
@@ -154,6 +164,23 @@ class FitnessTests(unittest.TestCase):
         self.assertEqual(incomplete_components["completion"], 0)
         self.assertGreater(complete_components["completion"], 0)
         self.assertGreater(complete, 500 * 2)
+
+    def test_short_suicidal_sprint_cannot_outscore_farther_run(self):
+        for short_x, short_frames, far_x, far_frames in (
+            (100, 1, 500, 500),
+            (400, 40, 2000, 2000),
+            (1500, 150, 2500, 2500),
+            (2500, 250, 3000, 3000),
+        ):
+            with self.subTest(short=(short_x, short_frames), far=(far_x, far_frames)):
+                short_fit, short_comp = calculate_fitness(
+                    x_max=short_x, frames_alive=short_frames, rings=0, score=0
+                )
+                far_fit, _ = calculate_fitness(
+                    x_max=far_x, frames_alive=far_frames, rings=0, score=0
+                )
+                self.assertEqual(short_comp["speed"], 0.0)
+                self.assertGreater(far_fit, short_fit)
 
 
 if __name__ == "__main__":

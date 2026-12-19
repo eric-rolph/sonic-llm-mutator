@@ -185,18 +185,56 @@ def get_action(state):
                 with self.assertRaisesRegex(PolicyValidationError, "format field access"):
                     validate_policy_source(source)
 
-    def test_allows_ordinary_format_and_fstrings(self):
-        # Plain placeholders and f-strings (the policies' own idiom) are fine.
-        validate_policy_source(
-            'def get_action(state):\n'
-            '    direction = "RIGHT"\n'
-            '    return "{},B".format(direction)\n'
-        )
+    def test_rejects_str_format_and_format_map_calls(self):
+        invalid_sources = {
+            "plain format": (
+                'def get_action(state):\n'
+                '    direction = "RIGHT"\n'
+                '    return "{},B".format(direction)\n'
+            ),
+            "concatenated format gadget": (
+                'def get_action(state):\n'
+                '    return ("{0." + "__class__}").format(state)\n'
+            ),
+            "str.format call": (
+                'def get_action(state):\n'
+                '    return str.format("{0}", state)\n'
+            ),
+            "format_map call": (
+                'def get_action(state):\n'
+                '    return "{direction}".format_map({"direction": "RIGHT"})\n'
+            ),
+            "concatenated format_map gadget": (
+                'def get_action(state):\n'
+                '    return ("{0." + "__init__}").format_map({"0": get_action})\n'
+            ),
+            "format attribute alias": (
+                'def get_action(state):\n'
+                '    fn = "".format\n'
+                '    return fn("RIGHT")\n'
+            ),
+        }
+        for label, source in invalid_sources.items():
+            with self.subTest(label=label):
+                with self.assertRaises(PolicyValidationError):
+                    validate_policy_source(source)
+
+    def test_allows_fstrings(self):
+        # f-strings (the policies' own idiom) remain allowed.
         validate_policy_source(
             'def get_action(state):\n'
             '    direction = state.get("dir", "RIGHT")\n'
             '    return f"{direction},B"\n'
         )
+
+    def test_checked_in_champion_and_skills_pass_validation(self):
+        from pathlib import Path
+
+        repo_root = Path(__file__).resolve().parent.parent
+        champion_path = repo_root / "policies" / "champion_policy.py"
+        skills_path = repo_root / "policies" / "skills.py"
+        validate_policy_source(champion_path.read_text(encoding="utf-8"))
+        policy_validator.validate_skills_source(skills_path.read_text(encoding="utf-8"))
 
     def test_rejects_executable_top_level_statements(self):
         source = """

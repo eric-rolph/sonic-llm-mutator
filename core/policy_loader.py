@@ -1,6 +1,6 @@
 import builtins
-import os
 import types
+from pathlib import Path
 
 from core.policy_validator import (
     SAFE_POLICY_BUILTIN_NAMES,
@@ -8,10 +8,35 @@ from core.policy_validator import (
     validate_skills_source,
 )
 
+
+def _deny_globals():
+    raise PermissionError("globals() is restricted in the runtime.")
+
+
 SAFE_POLICY_BUILTINS = {
     name: getattr(builtins, name)
     for name in SAFE_POLICY_BUILTIN_NAMES
 }
+SAFE_POLICY_BUILTINS["globals"] = _deny_globals
+
+
+def _make_restricted_globals(namespace):
+    """Return a shallow view of policy globals excluding dunder internals.
+
+    Policies use ``'_STATE' not in globals()`` to initialize module-level
+    state once across frames. Hiding dunder entries (such as ``__builtins__``
+    and ``__file__``) and returning a fresh dict prevents inspecting or
+    mutating the loader's runtime namespace.
+    """
+
+    def _restricted_globals():
+        return {
+            key: value
+            for key, value in namespace.items()
+            if not key.startswith("__")
+        }
+
+    return _restricted_globals
 
 
 def _deny_import(name, globals=None, locals=None, fromlist=(), level=0):
@@ -35,6 +60,7 @@ def _restricted_skills_module(skills_path):
     skills_module = types.ModuleType("policies.skills")
     safe_builtins = dict(SAFE_POLICY_BUILTINS)
     safe_builtins["__import__"] = _deny_import  # skills may not import anything
+    safe_builtins["globals"] = _deny_globals
     skills_module.__dict__.update(
         {
             "__builtins__": safe_builtins,
@@ -67,16 +93,24 @@ def _make_restricted_import(policies_pkg, skills_module):
     return _restricted_import
 
 
+def _resolve_skills_path(filepath):
+    policy_dir_skills = Path(filepath).parent / "skills.py"
+    if policy_dir_skills.is_file():
+        return str(policy_dir_skills)
+    cwd_skills = Path("policies") / "skills.py"
+    if cwd_skills.is_file():
+        return str(cwd_skills)
+    return None
+
+
 def load_policy(filepath):
     """Load validated generated code with a restricted builtin namespace."""
     with open(filepath, "r", encoding="utf-8") as f:
         source = f.read()
     validate_policy_source(source)
 
-    skills_path = os.path.join("policies", "skills.py")
-    skills_module = (
-        _restricted_skills_module(skills_path) if os.path.exists(skills_path) else None
-    )
+    skills_path = _resolve_skills_path(filepath)
+    skills_module = _restricted_skills_module(skills_path) if skills_path else None
 
     policies_pkg = types.ModuleType("policies")
     policies_pkg.__dict__["__path__"] = []  # mark as a package for attribute walks
@@ -85,6 +119,7 @@ def load_policy(filepath):
     policy_module = types.ModuleType("current_policy")
     safe_builtins = dict(SAFE_POLICY_BUILTINS)
     safe_builtins["__import__"] = _make_restricted_import(policies_pkg, skills_module)
+    safe_builtins["globals"] = _make_restricted_globals(policy_module.__dict__)
     policy_module.__dict__.update(
         {
             "__builtins__": safe_builtins,

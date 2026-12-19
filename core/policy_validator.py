@@ -153,8 +153,26 @@ def _validate_source(source, require_get_action, allow_skills_import):
             _validate_import(node)
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             _validate_function_definition(node)
+        # str.format field access ("{0.__class__}".format(x)) walks attributes
+        # without an ast.Attribute node, sidestepping the dunder-attribute check.
+        # Check string constants before rejecting .format/.format_map attributes
+        # so literal field-access gadgets preserve their specific error message.
+        if (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and _FORMAT_FIELD_ACCESS.search(node.value)
+        ):
+            raise PolicyValidationError(
+                "Policy may not use str.format field access ('{0.attr}'/'{0[key]}')."
+            )
+
+    for node in ast.walk(tree):
         if isinstance(node, ast.Attribute) and node.attr.startswith("__"):
             raise PolicyValidationError("Policy may not access dunder attributes.")
+        if isinstance(node, ast.Attribute) and node.attr in {"format", "format_map"}:
+            raise PolicyValidationError(
+                f"Policy may not use str.{node.attr} (use f-strings instead)."
+            )
         if isinstance(node, ast.While):
             raise PolicyValidationError("Policy may not use while loops in per-frame actions.")
         if (
@@ -164,18 +182,6 @@ def _validate_source(source, require_get_action, allow_skills_import):
             and node.value.endswith("__")
         ):
             raise PolicyValidationError("Policy may not reference dunder names.")
-        # str.format field access ("{0.__class__}".format(x)) walks attributes
-        # without an ast.Attribute node, sidestepping the dunder-attribute check
-        # above -- a namespace-disclosure gadget. Generated code never needs
-        # format-field templates, so reject any "{ <field> . | [ }" form.
-        if (
-            isinstance(node, ast.Constant)
-            and isinstance(node.value, str)
-            and _FORMAT_FIELD_ACCESS.search(node.value)
-        ):
-            raise PolicyValidationError(
-                "Policy may not use str.format field access ('{0.attr}'/'{0[key]}')."
-            )
         if isinstance(node, ast.Name):
             if not require_get_action and node.id == "globals":
                 raise PolicyValidationError("Generated skills may not reference globals.")

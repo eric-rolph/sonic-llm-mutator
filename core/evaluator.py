@@ -5,6 +5,8 @@ ACT1_COMPLETION_X = 9700
 # from what calculate_fitness actually computes.
 DISTANCE_WEIGHT = 2.0   # reward total rightward distance heavily
 SPEED_WEIGHT = 500.0    # distance-per-frame; makes a faster route win at equal distance
+SPEED_MIN_DISTANCE = 2500  # minimum distance before speed bonus unlocks
+SPEED_MIN_FRAMES = 900     # minimum survival frames (~15s at 60fps) before speed bonus unlocks
 RING_WEIGHT = 1.0       # small tie-breaker
 SCORE_WEIGHT = 0.01     # very small tie-breaker
 COMPLETION_BONUS = 5000  # one-off bonus for reaching the current level's end-zone X
@@ -13,7 +15,8 @@ LEVEL_CLEARED_BONUS = 25000  # per level fully cleared during a continuous play-
 FITNESS_FORMULA = (
     f"fitness = (levels_cleared * {LEVEL_CLEARED_BONUS:g})"
     f" + (total_distance * {DISTANCE_WEIGHT:g})"
-    f" + ((total_distance / frames) * {SPEED_WEIGHT:g})"
+    f" + (((total_distance / frames) * {SPEED_WEIGHT:g})"
+    f" if total_distance >= {SPEED_MIN_DISTANCE:g} and frames >= {SPEED_MIN_FRAMES:g} else 0)"
     f" + (rings * {RING_WEIGHT:g})"
     f" + (score * {SCORE_WEIGHT:g})"
     f" + ({COMPLETION_BONUS:g} if current level completed else 0)"
@@ -34,8 +37,9 @@ def calculate_fitness(
 
     Clearing whole levels dominates (a continuous run that beats more acts is
     always preferred), distance is the base objective within a level, speed is
-    the primary tie-breaker for comparable routes, and rings/score are
-    intentionally small bonuses.
+    the primary tie-breaker for comparable routes (gated on minimum distance and
+    frames so short suicidal sprints cannot outscore farther runs), and
+    rings/score are intentionally small bonuses.
 
     ``levels_cleared`` and ``cumulative_distance`` describe progress made in
     earlier acts of a continuous play-through; ``x_max`` is the furthest point
@@ -48,9 +52,10 @@ def calculate_fitness(
     # Total ground covered across every act played this episode.
     total_distance = cumulative_distance + x_max
 
-    # Speedrun metric: distance per frame, weighted strongly enough that a
-    # faster route beats a slower collector at the same distance.
-    speed_bonus = (total_distance / frames) * SPEED_WEIGHT
+    # Speedrun metric: distance per frame, gated so early-death short runs
+    # cannot exploit a tiny frame denominator to outscore farther runs.
+    speed_eligible = total_distance >= SPEED_MIN_DISTANCE and frames >= SPEED_MIN_FRAMES
+    speed_bonus = (total_distance / frames) * SPEED_WEIGHT if speed_eligible else 0.0
 
     # Reward pure distance heavily.
     distance_score = total_distance * DISTANCE_WEIGHT
