@@ -16,6 +16,17 @@ from core.policy_loader import load_policy
 
 _STOP = object()
 POLICY_MEMORY_LIMIT_BYTES = 512 * 1024 * 1024
+MAX_ACTION_LENGTH = 128
+
+
+def _validate_action(action):
+    if type(action) is not str:
+        raise TypeError(f"get_action returned non-string {type(action).__name__}")
+    if len(action) > MAX_ACTION_LENGTH:
+        raise ValueError(
+            f"get_action returned oversized action string ({len(action)} characters)"
+        )
+    return action
 
 
 class PolicyTimeout(Exception):
@@ -100,13 +111,7 @@ def _process_worker(policy_path, input_queue, output_queue, ready_queue, memory_
         if state is None:
             return
         try:
-            action = policy.get_action(state)
-            if type(action) is not str:
-                raise TypeError(f"get_action returned non-string {type(action).__name__}")
-            if len(action) > 128:
-                raise ValueError(
-                    f"get_action returned oversized action string ({len(action)} characters)"
-                )
+            action = _validate_action(policy.get_action(state))
             output_queue.put((True, action))
         except Exception as exc:  # noqa: BLE001
             output_queue.put((False, f"{type(exc).__name__}: {exc}"))
@@ -170,7 +175,8 @@ class PolicyRunner:
             if state is _STOP:
                 return
             try:
-                self._out.put((True, self.policy.get_action(state)))
+                action = _validate_action(self.policy.get_action(state))
+                self._out.put((True, action))
             except Exception as exc:  # noqa: BLE001 - surfaced to the caller thread
                 self._out.put((False, exc))
 

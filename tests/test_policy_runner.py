@@ -70,6 +70,56 @@ class SkillsSandboxTests(unittest.TestCase):
             )
             self.assertEqual(action, "RIGHT,B")
 
+    def test_load_policy_prefers_sibling_skills_over_cwd(self):
+        with tempfile.TemporaryDirectory() as policy_dir, tempfile.TemporaryDirectory() as cwd_dir:
+            with open(os.path.join(policy_dir, "skills.py"), "w", encoding="utf-8") as f:
+                f.write("def boost(state):\n    return 'RIGHT,B'\n")
+            os.makedirs(os.path.join(cwd_dir, "policies"), exist_ok=True)
+            with open(os.path.join(cwd_dir, "policies", "skills.py"), "w", encoding="utf-8") as f:
+                f.write("def boost(state):\n    return 'LEFT'\n")
+            policy_path = os.path.join(policy_dir, "candidate.py")
+            with open(policy_path, "w", encoding="utf-8") as f:
+                f.write(
+                    "import policies.skills as skills\n"
+                    "def get_action(state):\n    return skills.boost(state)\n"
+                )
+            previous = os.getcwd()
+            os.chdir(cwd_dir)
+            try:
+                policy = load_policy(policy_path)
+                self.assertEqual(policy.get_action({}), "RIGHT,B")
+            finally:
+                os.chdir(previous)
+
+    def test_policy_globals_hides_dunders_and_prevents_namespace_mutation(self):
+        from core.policy_loader import SAFE_POLICY_BUILTINS
+
+        with self.assertRaises(PermissionError):
+            SAFE_POLICY_BUILTINS["globals"]()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            policy_path = os.path.join(tmp, "policy.py")
+            with open(policy_path, "w", encoding="utf-8") as f:
+                f.write(
+                    "def get_action(state):\n"
+                    "    global _STATE\n"
+                    "    if '_STATE' not in globals():\n"
+                    "        _STATE = 0\n"
+                    "    _STATE += 1\n"
+                    "    snap = globals()\n"
+                    "    snap['extra'] = 'ignored'\n"
+                    "    builtins_key = '_' + '_builtins_' + '_'\n"
+                    "    file_key = '_' + '_file_' + '_'\n"
+                    "    if builtins_key in snap or file_key in snap:\n"
+                    "        return 'BAD'\n"
+                    "    if 'extra' in globals():\n"
+                    "        return 'MUTATED'\n"
+                    "    return 'RIGHT' if _STATE == 1 else 'RIGHT,B'\n"
+                )
+            policy = load_policy(policy_path)
+            self.assertEqual(policy.get_action({}), "RIGHT")
+            self.assertEqual(policy.get_action({}), "RIGHT,B")
+
 
 class FastPolicy:
     def get_action(self, state):
@@ -92,6 +142,25 @@ class HangingPolicy:
     def get_action(self, state):
         time.sleep(5)
         return "RIGHT"
+
+
+class StrSubclass(str):
+    pass
+
+
+class NonStringPolicy:
+    def get_action(self, state):
+        return ["RIGHT"]
+
+
+class StrSubclassPolicy:
+    def get_action(self, state):
+        return StrSubclass("RIGHT")
+
+
+class OversizedActionPolicy:
+    def get_action(self, state):
+        return "R" * 129
 
 
 class PolicyRunnerTests(unittest.TestCase):
@@ -161,6 +230,21 @@ class PolicyRunnerTests(unittest.TestCase):
 
             self.assertTrue(runner.process_isolation)
             self.assertFalse(runner.worker_alive)
+
+    def test_thread_worker_enforces_action_type_and_length_checks(self):
+        for bad_policy, exc_type in (
+            (NonStringPolicy(), TypeError),
+            (StrSubclassPolicy(), TypeError),
+            (OversizedActionPolicy(), ValueError),
+        ):
+            with self.subTest(policy=type(bad_policy).__name__):
+                runner = PolicyRunner(bad_policy)
+                try:
+                    self.assertFalse(runner.process_isolation)
+                    with self.assertRaises(exc_type):
+                        runner.get_action({}, timeout=1.0)
+                finally:
+                    runner.close()
 
 
 if __name__ == "__main__":

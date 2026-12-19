@@ -561,29 +561,115 @@ def promotion_confirmed(original_fitness, retest_fitness, bar):
     return original_fitness > bar and retest_fitness > bar
 
 
-def retest_candidate_fitness(env, mutator, candidate_path, max_frames, action_repeat):
+def retest_candidate_evaluation(env, mutator, candidate_path, max_frames, action_repeat):
     """Re-evaluate a candidate once to confirm a fitness gain reproduces.
 
-    Returns the retest fitness, or None if it could not be run (the caller then
-    keeps the original single-eval decision).
+    Returns ``(fitness, failure_reason, screenshot_path, trace, components, ring)``
+    or ``None`` if it could not be run (the caller then withholds promotion).
     """
     try:
         policy = load_policy(candidate_path)
     except Exception as e:
         print(f"Retest load failed: {e}")
         return None
+    ring = FailureSnapshotRing()
     try:
-        return evaluate_policy(
+        fitness, _frames_alive, _max_x, failure_reason, screenshot_path, trace, components = evaluate_policy(
             env,
             policy,
             mutator,
             max_frames,
             action_repeat=action_repeat,
-            snapshot_sink=FailureSnapshotRing(),
-        )[0]
+            snapshot_sink=ring,
+        )
     except Exception as e:
         print(f"Retest eval failed: {e}")
         return None
+    return fitness, failure_reason, screenshot_path, trace, components, ring
+
+
+def retest_candidate_fitness(env, mutator, candidate_path, max_frames, action_repeat):
+    """Re-evaluate a candidate once to confirm a fitness gain reproduces.
+
+    Returns the retest fitness, or None if it could not be run (the caller then
+    keeps the original single-eval decision).
+    """
+    result = retest_candidate_evaluation(
+        env, mutator, candidate_path, max_frames, action_repeat
+    )
+    return result[0] if result is not None else None
+
+
+def resolve_retest_outcome(
+    original_fitness,
+    original_reason,
+    original_trace,
+    original_components,
+    original_screenshot,
+    original_ring,
+    retest_result,
+    working_fitness,
+    screenshot_destination=None,
+):
+    """Confirm a candidate gain and keep metadata aligned with the min-fitness run."""
+    if retest_result is None:
+        return {
+            "fitness": original_fitness,
+            "reason": original_reason,
+            "trace": original_trace,
+            "components": original_components,
+            "screenshot": original_screenshot,
+            "ring": original_ring,
+            "confirmed": False,
+            "promotable": False,
+        }
+
+    (
+        retest_fitness,
+        retest_reason,
+        retest_screenshot,
+        retest_trace,
+        retest_components,
+        retest_ring,
+    ) = retest_result
+    retest_components = dict(retest_components or {})
+    confirmed = (
+        promotion_confirmed(original_fitness, retest_fitness, working_fitness)
+        and not retest_components.get("runtime_error")
+    )
+
+    if retest_fitness < original_fitness:
+        synced_components = dict(retest_components)
+        for marker_key in ("frontier_guard_marker", "frontier_guard_markers"):
+            if marker_key in (original_components or {}):
+                synced_components[marker_key] = original_components[marker_key]
+        if retest_screenshot and screenshot_destination:
+            synced_screenshot = preserve_frontier_screenshot(
+                retest_screenshot, screenshot_destination
+            )
+        else:
+            synced_screenshot = retest_screenshot
+        return {
+            "fitness": retest_fitness,
+            "reason": retest_reason,
+            "trace": retest_trace,
+            "components": synced_components,
+            "screenshot": synced_screenshot,
+            "ring": retest_ring,
+            "confirmed": confirmed,
+            "promotable": confirmed,
+        }
+
+    return {
+        "fitness": original_fitness,
+        "reason": original_reason,
+        "trace": original_trace,
+        "components": original_components,
+        "screenshot": original_screenshot,
+        "ring": original_ring,
+        "confirmed": confirmed,
+        "promotable": confirmed,
+    }
 
 
 def candidate_is_promotable(env, policy, components):
@@ -875,21 +961,28 @@ def run_evaluation_loop(
             and best_candidate_path
             and os.path.exists(best_candidate_path)
         ):
-            retest_fitness = retest_candidate_fitness(
+            retest_result = retest_candidate_evaluation(
                 env, mutator, best_candidate_path, max_frames, action_repeat
             )
-            if retest_fitness is not None:
-                confirmed = promotion_confirmed(
-                    best_candidate_fitness, retest_fitness, working_fitness
-                )
+            outcome = resolve_retest_outcome(
+                best_candidate_fitness,
+                best_candidate_reason,
+                best_candidate_trace,
+                best_candidate_components,
+                best_candidate_screenshot,
+                best_candidate_ring,
+                retest_result,
+                working_fitness,
+                screenshot_destination=f"artifacts/failures/generation_{gen}_best.png",
+            )
+            if retest_result is not None:
+                retest_fitness = retest_result[0]
+                confirmed = outcome["confirmed"]
                 print(
                     f"Retest of best candidate: {best_candidate_fitness:.2f} -> "
                     f"{retest_fitness:.2f} (bar {working_fitness:.2f}); "
                     f"{'confirmed' if confirmed else 'NOT reproduced -- variance, not promoting'}"
                 )
-                best_candidate_fitness = min(best_candidate_fitness, retest_fitness)
-                if not confirmed:
-                    best_candidate_promotable = False
             else:
                 # An unconfirmable gain must not become the champion: silently
                 # falling back to single-eval promotion re-opened the exact
@@ -899,7 +992,13 @@ def run_evaluation_loop(
                     "Retest could not run; withholding promotion of "
                     f"{best_candidate_fitness:.2f} (unconfirmed against bar {working_fitness:.2f})."
                 )
-                best_candidate_promotable = False
+            best_candidate_fitness = outcome["fitness"]
+            best_candidate_reason = outcome["reason"]
+            best_candidate_trace = outcome["trace"]
+            best_candidate_components = outcome["components"]
+            best_candidate_screenshot = outcome["screenshot"]
+            best_candidate_ring = outcome["ring"]
+            best_candidate_promotable = outcome["promotable"]
 
         promoted = best_candidate_promotable and best_candidate_fitness > working_fitness
         # Only a promoted run may replace the persisted diagnosis window: a
