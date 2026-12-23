@@ -1,30 +1,127 @@
 # Sonic LLM Mutator
 
-![Dashboard Screenshot](docs/dashboard.png)
+An AI model writes a Python program that plays Sonic the Hedgehog, watches it fail, and rewrites it. Over many generations the program gets further. The finished player is plain Python and needs no AI model to run.
 
-Evolves Python controllers to play Sonic the Hedgehog by using an LLM to mutate policy code between retro emulator runs. An evaluation loop tests candidate policies against `stable-retro` or legacy `gym-retro`, scores progress across acts, and feeds failure traces and screenshots into the next mutation. An optional MCP server exposes the emulator and failure snapshots for interactive debugging.
+[![Video: an evolved policy playing Sonic the Hedgehog](https://img.youtube.com/vi/5gRK_w-sXaI/0.jpg)](https://www.youtube.com/watch?v=5gRK_w-sXaI)
 
-## Run 227 Demo
+*Run 227: an evolved policy playing Sonic after 227 generations of automated mutation. [Watch the video](https://www.youtube.com/watch?v=5gRK_w-sXaI).*
 
-<div align="center">
-  <a href="https://www.youtube.com/watch?v=5gRK_w-sXaI">
-    <img src="https://img.youtube.com/vi/5gRK_w-sXaI/0.jpg" alt="Sonic Run 227" width="600">
-  </a>
-  <br>
-  <em>Run 227: an evolved policy playing Sonic after 227 generations of automated mutation.</em>
-</div>
+> [!WARNING]
+> This project runs Python code written by an AI model on your machine. The safeguards are layered defenses, not a complete sandbox. Run it only in an isolated environment, such as the Docker setup below, and review generated code before you reuse it anywhere else. Read [Security](#security) first.
 
-## Architecture
+**You need:**
+
+- Your own Sonic the Hedgehog (Genesis) ROM. None is included.
+- Linux, WSL or Docker with Python 3.10–3.12. Native Windows works only with an older setup.
+- For evolving new players: a local code model, plus a vision model that is either local or in the cloud.
+- `ffmpeg`, if you want the dashboard to show videos of the runs.
+
+## Setup
+
+### Linux / WSL / Docker (recommended: Python 3.10-3.12 + stable-retro)
+
+```bash
+git clone https://github.com/eric-rolph/sonic-llm-mutator.git
+cd sonic-llm-mutator
+python -m venv venv && . venv/bin/activate
+pip install -r requirements-linux.txt
+python -m stable_retro.import /path/to/your/roms
+```
+
+See how the included champion does on Act 1. This needs the ROM but no AI model:
+
+```bash
+python benchmark_policies.py --states GreenHillZone.Act1 --policies policies/champion_policy.py
+```
+
+It prints one table row with the fitness, the furthest point reached and the reason the run ended.
+
+To train in Docker instead, build the image and run it with a small writable area:
+
+```bash
+docker build -t sonic-llm-mutator .
+docker run --rm --cap-drop=ALL --read-only --tmpfs /tmp \
+    -v "$PWD/artifacts:/app/artifacts" -v "$PWD/policies:/app/policies" \
+    -v /path/to/roms:/roms:ro --env-file .env \
+    --add-host host.docker.internal:host-gateway sonic-llm-mutator \
+    sh -c "python -m stable_retro.import /roms && python main.py"
+```
+
+The container reaches a model server on your own machine at `http://host.docker.internal:1234/v1` (LM Studio's port). The [Dockerfile](Dockerfile) header explains the flags.
+
+### Windows (legacy: Python 3.8 + gym-retro)
+
+`gym-retro` does not publish Windows wheels past Python 3.8 (EOL), so native Windows stays on the pinned legacy setup. Prefer WSL above for new installations.
+
+1. Install dependencies:
+   ```powershell
+   uv venv --python 3.8 venv38
+   .\venv38\Scripts\Activate.ps1
+   uv pip install -r requirements.txt              # core training loop
+   uv pip install -r requirements-dashboard.txt    # optional: Streamlit dashboard
+   uv pip install -r requirements-dev.txt          # optional: tests + ruff
+   ```
+2. Import the Sonic the Hedgehog ROM:
+   ```powershell
+   python -m retro.import /path/to/your/roms
+   ```
+
+### Configure model endpoints
+
+The loop uses two models, each behind any OpenAI-compatible `/v1` address. The `MICRO` model rewrites code. The `MACRO` model also looks at pictures of the failure.
+
+Copy [.env.example](.env.example) to `.env` and fill in your values. `run_pipeline.ps1` loads `.env` automatically. On Linux run `set -a; . ./.env; set +a`. You can also set the variables directly (PowerShell example):
+
+```powershell
+# Cloud Vision Provider (OpenRouter, Gemini, Anthropic, OpenAI, Kimi)
+$env:MACRO_API_KEY="your_api_key_here"
+$env:MACRO_BASE_URL="https://openrouter.ai/api/v1" # Or https://generativelanguage.googleapis.com/v1beta/openai/ for Gemini
+$env:MACRO_MODEL="anthropic/claude-sonnet-4-6"     # Or gemini-2.5-pro, gpt-4o, etc.
+
+# Local Code Provider (LM Studio, Ollama, llama.cpp, vLLM, Apple MLX)
+$env:MICRO_BASE_URL="http://localhost:11434/v1"    # Ollama default. Use 1234 for LM Studio.
+$env:MICRO_MODEL="qwen2.5-coder"                   # Your locally loaded model
+```
+
+**Fully local (no cloud key):** Point the macro tier at the same local server if your model supports vision (e.g., Gemma or Qwen-VL in LM Studio), and disable proactive vision polling so it does not contend with code mutations on the shared endpoint (death-frame analysis still runs on failures):
+
+```powershell
+$env:MACRO_API_KEY="lm-studio"; $env:MACRO_BASE_URL="http://localhost:1234/v1"; $env:MACRO_MODEL="your-vision-model"
+$env:SONIC_PROACTIVE_VISION="0"   # skip proactive polling on a shared local endpoint
+```
+
+### Run
+
+Start with a few generations. With a cloud vision model, each one can make paid calls:
+
+```bash
+python main.py --generations 15 --frames 12000
+```
+
+`--generations` adds that many to where the last run stopped. Without it, `python main.py` carries on to generation 500. `--candidates` sets how many players are tried in each generation (default 2). On Windows, `.\run_pipeline.ps1 -Generations 15 -Frames 12000` does the same and loads `.env` for you.
+
+Watch the progress in a second terminal:
+
+```bash
+pip install -r requirements-dashboard.txt
+streamlit run dashboard.py
+```
+
+![The dashboard: videos of the champion and the latest attempt, a fitness graph over 240 generations and the change in the generated code](docs/dashboard.png)
+
+## How it works
+
+An evaluation loop tests candidate policies against `stable-retro` or legacy `gym-retro`, scores progress across acts, and feeds failure traces and screenshots into the next mutation.
 
 1. **Emulator Wrapper (`emulator/sonic_env.py`)**: Wraps `stable-retro` (or legacy `gym-retro`) and exposes Sonic's RAM state (velocity, coordinates, zone/act, rings) as a plain dict.
 2. **LLM Mutator (`llm/`)**: Rewrites the control policy from failure context (trace, screenshot, semantic memory). Routes visual failures to a vision model (such as OpenRouter or Gemini) and pure code faults to a local LLM (such as Ollama or LM Studio).
 3. **Orchestrator (`core/` and `main.py`)**: Runs candidate policies, computes speedrun fitness (penalizing stagnation), and manages promotion and population archives.
 4. **Policies (`policies/`)**: Generated Python scripts that choose button presses each frame. `policies/champion_policy.py` and its extracted skill library (`policies/skills.py`) are committed so a fresh clone can inspect and benchmark the current best policy.
 5. **Web Dashboard (`dashboard.py`)**: Streamlit app tracking fitness over generations and playing `.mp4` recordings of the champion and latest candidate runs.
-6. **Agentic Failure Diagnosis (`core/diagnosis.py`)**: On visual failures, gives the vision model tools to rewind emulator savestates before the failure, inspect RAM state, and test counterfactual inputs (`RIGHT,B` from 2 seconds earlier). Verified escapes compile directly into the policy. See [Verified Escapes: Sweep First, Vision Second](#verified-escapes-sweep-first-vision-second).
-7. **MCP Debugging Sidecar (`emulator/mcp_server.py`)**: FastMCP server for interactive emulator control from an MCP client (`reset_game`, `get_game_state`, `get_screenshot`, `step_frames`) plus the failure-window tools used during diagnosis (`list_failure_window`, `view_failure_frame`, `try_failure_actions`).
+6. **Agentic Failure Diagnosis (`core/diagnosis.py`)**: On visual failures, gives the vision model tools to rewind emulator savestates before the failure, inspect RAM state, and test counterfactual inputs (`RIGHT,B` from 2 seconds earlier). Verified escapes compile directly into the policy. See [Verified escapes](#verified-escapes-sweep-first-vision-second).
+7. **MCP Debugging Sidecar (`emulator/mcp_server.py`)**: FastMCP server for interactive emulator control from an MCP client (`reset_game`, `get_game_state`, `get_screenshot`, `step_frames`) plus the failure-window tools used during diagnosis (`list_failure_window`, `view_failure_frame`, `try_failure_actions`). Install it with `pip install "mcp[cli]>=1.0"`; training does not need it.
 
-## Two-Tier LLM Routing
+## Two-tier LLM routing
 
 `llm/mutator.py` routes mutation requests based on how the previous run failed, using the standard OpenAI Python SDK against any `/v1`-compatible endpoint:
 
@@ -35,7 +132,7 @@ Evolves Python controllers to play Sonic the Hedgehog by using an LLM to mutate 
 
 > Earlier 30-generation runs treated "stuck" as a blind code bug and routed it to the code model. Without vision, the policy plateaued on Act 2 geometry it could not see. Routing stuck failures to the vision tier broke that plateau.
 
-## Verified Escapes: Sweep First, Vision Second
+## Verified escapes: sweep first, vision second
 
 A single death frame shows *where* Sonic failed, not *what input sequence clears the obstacle*. The pipeline verifies escapes experimentally before modifying the policy:
 
@@ -44,15 +141,15 @@ A single death frame shows *where* Sonic failed, not *what input sequence clears
 3. **Agentic vision diagnosis (fallback)**: Only if the sweep fails does the vision model get an interactive tool-calling session over the same window, informed of the moves that already failed:
    - `view_frame(frames_before_failure)`: Rewind a separate non-recording emulator to a captured snapshot; returns authoritative RAM state and a screenshot.
    - `try_actions(frames_before_failure, actions, hold_frames)` / `try_action_sequence(...)`: Execute a counterfactual input and report movement, ring/life changes, and whether it passed the frontier.
-   - `finish_diagnosis(report)`: Submit findings (capped at 6 tool calls before forcing a final report).
+   - `finish_diagnosis(report)`: Submit findings (capped at 10 tool calls before forcing a final report).
 4. **Strict verification**: An escape only counts if it beats the run's frontier `x` **and Sonic survives** through a post-input settle window with no life loss. A jump that crosses the frontier while falling into a pit is rejected.
 5. **Deterministic compilation**: Verified escapes compile directly into a guard prepended to the working policy (`core/frontier.py`), rather than asking the LLM to transcribe its own finding. Forward run-ups compile **position-gated** (hold the run-up until the measured launch `x`, then time-replay the jump), which replays more reliably than band-anchored timing on tight jumps.
 
-One sweep or diagnosis is cached for the whole generation until the frontier moves, so stagnant generations incur no repeat cost. Disable with `SONIC_AGENTIC_DIAGNOSIS=0`. If the endpoint lacks tool calling, savestates are unavailable, or no vision key is set, the pipeline falls back to one-shot failure montage prompts.
+One sweep or diagnosis is cached until the frontier moves, so most stagnant generations incur no repeat cost. If the run stays stuck there for three more generations, it tries again. `SONIC_AGENTIC_DIAGNOSIS=0` turns off both the sweep and the diagnosis. If the endpoint lacks tool calling, savestates are unavailable, or no vision key is set, the pipeline falls back to one-shot failure montage prompts.
 
 The persisted window is also exposed through `emulator/mcp_server.py` (`list_failure_window`, `view_failure_frame`, `try_failure_actions`) so you can replay the exact failure interactively.
 
-## How This Differs from Other LLM Game Agents
+## How this differs from other LLM game agents
 
 LLM game agents generally take one of two approaches:
 
@@ -63,12 +160,12 @@ This repo uses the **code-evolver** approach and combines four pieces in one loo
 
 1. **Real-time 60 fps platformer**: The evolved `get_action(state)` runs on a momentum-driven Genesis platformer via `stable-retro`/`gym-retro`, rather than turn-based games or static math problems.
 2. **Failure-conditioned two-tier routing**: Vision models diagnose visual failure points instead of running per-frame perception, while local code models handle code faults.
-3. **Mostly local training**: Most mutations run on a local model; cloud VLM calls happen only on visual failures.
+3. **Mostly local training**: Most mutations run on a local model. The vision model is called for visual failures and, unless `SONIC_PROACTIVE_VISION=0`, about once every 300 frames to name the hazard ahead. Labels are cached by location, so a known spot costs no call.
 4. **Combined search mechanisms**: Pairs a [Voyager](https://arxiv.org/abs/2305.16291)-style skill library, FunSearch-style crossover over a diversity-preserving population archive, and VLM failure diagnosis with continuous multi-act evaluation.
 
 At runtime, the evolved policy is deterministic, readable Python with zero API cost per frame.
 
-### Efficiency: Evolved Policy vs. In-Loop VLM (Measured)
+### Efficiency: evolved policy vs. in-loop VLM (measured)
 
 Measured on `policies/champion_policy.py` clearing Green Hill Zone Act 1 (legacy `gym-retro` backend) compared against a projected in-loop VLM agent over the same frames:
 
@@ -89,97 +186,64 @@ python efficiency_report.py --usd-per-call 0.005 --latency 2.0 # project in-loop
 
 Trade-off: an in-loop VLM needs no training and generalizes zero-shot to new games. Evolving code trades up-front, game-specific search for a fast, deterministic, inspectable runtime. `--usd-per-call`, `--latency`, and `--frames-per-decision` are all configurable.
 
-## Pipeline Safeguards
+## Pipeline safeguards
 
 1. **Policy preflight validation**: Before importing generated Python, an AST validator checks syntax, requires a top-level `get_action(state)`, restricts imports to `policies.skills`, rejects executable top-level statements, and blocks filesystem/code-execution builtins. Invalid candidates score `0.0`.
 2. **Bounded validator repair**: A candidate failing preflight is archived with its validator error and sent to the local code model for one repair pass. The repaired code is validated once and never recurses or calls the vision tier.
-3. **Runaway-policy timeout**: Each `get_action` call executes on a daemon worker thread (`core/policy_runner.py`) with a hard wall-clock timeout so infinite loops fail cleanly instead of hanging.
+3. **Runaway-policy timeout**: Each policy runs in its own child process (`core/policy_runner.py`) with a memory cap and a hard wall-clock timeout on every `get_action` call, so infinite loops fail cleanly instead of hanging.
 4. **Video buffer flushing**: Calls an extra `env.reset()` before teardown so `.bk2` recordings flush cleanly to disk even on early termination.
 5. **Prompt cache breaking**: Seeds mutator prompts with a randomized token to prevent local LLMs from looping on cached prompt prefixes.
 
-> **Security note:** This pipeline executes model-generated code and reads model-influenced artifacts. Three inputs are untrusted: (1) generated policy code (`get_action`), run under a restricted-builtins namespace in a memory-capped, timeout-bounded child process; (2) generated skills code (`policies/skills.py`), run under the same restricted namespace; and (3) artifact files (diagnosis savestate windows in `artifacts/diagnosis/`, vision cache, semantic bank). AST preflight, restricted builtins, path containment, and runtime timeouts are layered defenses, not a complete sandbox. Run only in an isolated environment, treat untrusted `policies/` or `artifacts/` as executable input, and review generated code before reusing it elsewhere.
->
-> **Containerized runs:** The [Dockerfile](Dockerfile) builds a non-root image. Harden runs with `--read-only --tmpfs /tmp`, `--cap-drop=ALL`, and `--network=none` (drop `--network=none` only if your model endpoint is remote). Mount only `artifacts/` and `policies/` writable; mount everything else read-only.
+## Security
 
-## Setup
+This pipeline executes model-generated code and reads model-influenced artifacts. Three inputs are untrusted:
 
-### Linux / WSL / Docker (recommended: Python 3.10-3.12 + stable-retro)
+1. Generated policy code (`get_action`), run under a restricted-builtins namespace in a memory-capped, timeout-bounded child process.
+2. Generated skills code (`policies/skills.py`), run under the same restricted namespace.
+3. Artifact files (diagnosis savestate windows in `artifacts/diagnosis/`, vision cache, semantic bank).
 
-```bash
-python -m venv venv && . venv/bin/activate
-pip install -r requirements-linux.txt
-python -m stable_retro.import /path/to/your/roms
-python main.py
-```
+AST preflight, restricted builtins, path containment, and runtime timeouts are layered defenses, not a complete sandbox. Run only in an isolated environment, treat untrusted `policies/` or `artifacts/` as executable input, and review generated code before reusing it elsewhere.
 
-Or run in Docker (see the [Dockerfile](Dockerfile) header for full flags, including reaching a host model server):
+**Containerized runs:** The [Dockerfile](Dockerfile) builds a non-root image. Harden runs with `--read-only --tmpfs /tmp`, `--cap-drop=ALL`, and `--network=none` (drop `--network=none` only if your model endpoint is remote). Mount only `artifacts/` and `policies/` writable; mount everything else read-only.
 
-```bash
-docker build -t sonic-llm-mutator .
-docker run --rm -v "$PWD:/app" -v /path/to/roms:/roms --env-file .env \
-    sonic-llm-mutator sh -c "python -m stable_retro.import /roms && python main.py"
-```
+## Speedrun-first, continuous play-through
 
-### Windows (legacy: Python 3.8 + gym-retro)
+Training starts in Green Hill Zone Act 1 and continues across act transitions (`zone`/`act` read from emulator RAM). Fitness prioritizes, in order: **acts cleared**, total distance, and speed (fewer frames), with rings and score as small tie-breakers plus an act-completion bonus. Per-act progress resets on each act transition so the `x` coordinate resetting to ~0 does not trigger stuck detection.
 
-`gym-retro` does not publish Windows wheels past Python 3.8 (EOL), so native Windows stays on the pinned legacy setup. Prefer WSL above for new installations.
+Policies receive `state['zone']` and `state['act']` so they can branch per level (for example, Labyrinth Zone's water sections). The frame budget (`max_frames`) spans multiple acts, while weak candidates exit early via stuck detection.
 
-1. Install dependencies:
-   ```powershell
-   uv venv --python 3.8 venv38
-   .\venv38\Scripts\Activate.ps1
-   uv pip install -r requirements.txt              # core training loop
-   uv pip install -r requirements-dashboard.txt    # optional: Streamlit dashboard
-   uv pip install -r requirements-dev.txt          # optional: tests + ruff
-   ```
-2. Import the Sonic the Hedgehog ROM:
-   ```powershell
-   python -m retro.import /path/to/your/roms
-   ```
+Mutation prompts include compact frame traces (position, velocity, zone/act, rings, vision context, action taken) and a recent-frame montage on fatal visual failures.
 
-### Configure Model Endpoints
+Every evaluated candidate is stored in a deduplicated population archive under `artifacts/population/`, retaining best observed fitness, failure context, and obstacle specialists. Crossover parents are chosen with a P-UCB-style score balancing fitness and exploration, seeded with the evaluated working champion before generation 1. Stagnation resets exploration state without discarding the champion, while the smaller legacy policy pool acts as a fallback until the archive fills.
 
-Copy [.env.example](.env.example) to `.env` and fill in your values (`run_pipeline.ps1` loads `.env` automatically; on Linux run `set -a; . ./.env; set +a`), or export environment variables directly (PowerShell example):
+When traces show the working policy repeatedly stalling at one `zone`/`act`/`x` frontier, one candidate slot receives a deterministic narrow recovery guard while the remaining slot stays open for LLM mutation or crossover, preventing full-policy rewrites from regressing earlier acts.
+
+## Emulator backends
+
+Both `stable-retro` and legacy `gym-retro` are supported. The default backend (`auto`) imports `stable_retro` first and falls back to `retro`. Force one with `SONIC_RETRO_BACKEND` or `--backend`, using `stable`, `legacy` or `auto`:
 
 ```powershell
-# Cloud Vision Provider (OpenRouter, Gemini, Anthropic, OpenAI, Kimi)
-$env:MACRO_API_KEY="your_api_key_here"
-$env:MACRO_BASE_URL="https://openrouter.ai/api/v1" # Or https://generativelanguage.googleapis.com/v1beta/openai/ for Gemini
-$env:MACRO_MODEL="anthropic/claude-3.5-sonnet"     # Or gemini-2.5-pro, gpt-4o, etc.
-
-# Local Code Provider (LM Studio, Ollama, llama.cpp, vLLM, Apple MLX)
-$env:MICRO_BASE_URL="http://localhost:11434/v1"    # Ollama default. Use 1234 for LM Studio.
-$env:MICRO_MODEL="qwen2.5-coder"                   # Your locally loaded model
+$env:SONIC_RETRO_BACKEND="legacy"  # or "stable" / "auto"
 ```
 
-**Fully local (no cloud key):** Point the macro tier at the same local server if your model supports vision (e.g., Gemma or Qwen-VL in LM Studio), and disable proactive per-frame vision polling so it does not contend with code mutations on the shared endpoint (death-frame analysis still runs on failures):
+Native Windows Python 3.8 keeps `gym-retro` as the fallback because `stable-retro` 1.0.0 has no Windows wheel for that environment. Test `--backend stable` in WSL/Linux before switching training runs to `stable-retro`.
+
+## Benchmark policies
+
+These examples use the Windows setup. On Linux, use `python` in place of `.\venv38\Scripts\python.exe`.
 
 ```powershell
-$env:MACRO_API_KEY="lm-studio"; $env:MACRO_BASE_URL="http://localhost:1234/v1"; $env:MACRO_MODEL="your-vision-model"
-$env:SONIC_PROACTIVE_VISION="0"   # skip proactive polling on a shared local endpoint
+# Quick emulator smoke test
+.\venv38\Scripts\python.exe benchmark_policies.py --backend legacy --max-frames 900 --states GreenHillZone.Act1 --policies policies/champion_policy.py
+
+# Several acts
+.\venv38\Scripts\python.exe benchmark_policies.py --max-frames 5000
+
+# Hold each action for 3 frames
+.\venv38\Scripts\python.exe benchmark_policies.py --max-frames 5000 --action-repeat 3
 ```
 
-### Run
-
-Start the evolutionary loop:
-
-```bash
-python main.py
-```
-
-For a bounded resume run (`--generations` adds generations from the current history endpoint):
-
-```powershell
-.\run_pipeline.ps1 -Generations 15 -Frames 12000
-# Equivalent:
-python main.py --generations 15 --frames 12000
-```
-
-Launch the live dashboard in a second terminal:
-
-```bash
-streamlit run dashboard.py
-```
+By default it tests five acts. Add `--json` for raw results.
 
 ## Development
 
@@ -193,45 +257,6 @@ ruff check .
 
 CI runs lint and unit tests on Python 3.8, 3.11, and 3.12, plus a real `stable-retro` smoke test against the bundled homebrew Airstriker ROM (`.github/workflows/evaluate_policy.yml`).
 
-## Speedrun-First, Continuous Play-Through
+## License
 
-Training starts in Green Hill Zone Act 1 and continues across act transitions (`zone`/`act` read from emulator RAM). Fitness prioritizes, in order: **acts cleared**, total distance, and speed (fewer frames), with rings and score as small tie-breakers plus an act-completion bonus. Per-act progress resets on each act transition so the `x` coordinate resetting to ~0 does not trigger stuck detection.
-
-Policies receive `state['zone']` and `state['act']` so they can branch per level (for example, Labyrinth Zone's water sections). The frame budget (`max_frames`) spans multiple acts, while weak candidates exit early via stuck detection.
-
-Mutation prompts include compact frame traces (position, velocity, zone/act, rings, vision context, action taken) and a recent-frame montage on fatal visual failures.
-
-Every evaluated candidate is stored in a deduplicated population archive under `artifacts/population/`, retaining best observed fitness, failure context, and obstacle specialists. Crossover parents are chosen with a P-UCB-style score balancing fitness and exploration, seeded with the evaluated working champion before generation 1. Stagnation resets exploration state without discarding the champion, while the smaller legacy policy pool acts as a fallback until the archive fills.
-
-When traces show the working policy repeatedly stalling at one `zone`/`act`/`x` frontier, one candidate slot receives a deterministic narrow recovery guard while the remaining slot stays open for LLM mutation or crossover, preventing full-policy rewrites from regressing earlier acts.
-
-## Emulator Backends
-
-Both `stable-retro` and legacy `gym-retro` are supported. The default backend (`auto`) imports `stable_retro` first and falls back to `retro`.
-
-Force a backend with `SONIC_RETRO_BACKEND` or `--backend`:
-
-```powershell
-$env:SONIC_RETRO_BACKEND="legacy"  # or "stable" / "auto"
-.\venv38\Scripts\python.exe benchmark_policies.py --backend legacy --max-frames 900 --states GreenHillZone.Act1 --policies policies/champion_policy.py
-```
-
-Native Windows Python 3.8 keeps `gym-retro` as the fallback because `stable-retro` 1.0.0 has no Windows wheel for that environment. Test `--backend stable` in WSL/Linux before switching training runs to `stable-retro`.
-
-Benchmark policies across multiple acts:
-
-```bash
-.\venv38\Scripts\python.exe benchmark_policies.py --max-frames 5000
-```
-
-Experiment with frame-skip evaluation using `--action-repeat`:
-
-```bash
-.\venv38\Scripts\python.exe benchmark_policies.py --max-frames 5000 --action-repeat 3
-```
-
-Run a quick emulator smoke test:
-
-```bash
-.\venv38\Scripts\python.exe benchmark_policies.py --backend legacy --max-frames 900 --states GreenHillZone.Act1 --policies policies/champion_policy.py
-```
+[MIT](LICENSE)
