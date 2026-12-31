@@ -45,7 +45,7 @@ from core.history import EvolutionHistory, best_promotion
 from core.policy_loader import load_policy
 from core.pool import load_pool_codes, update_pool
 from core.population import PopulationArchive
-from core.selection import Candidate, select_candidate
+from core.selection import Candidate, promotion_confirmed, select_candidate
 from llm.mutator import MutatorClient
 
 
@@ -537,17 +537,6 @@ def resolve_working_fitness_floor(
             )
         return baseline_fitness
     return max(baseline_fitness, champion_fitness)
-
-
-def promotion_confirmed(original_fitness, retest_fitness, bar):
-    """A would-be promotion is only confirmed when the candidate beats the bar on
-    BOTH the original evaluation and a retest.
-
-    Evaluation has run-to-run variance (observed live: the same policy scoring
-    54397 or 50541 depending on get_action timing under load), so a single lucky
-    eval must not become the champion.
-    """
-    return original_fitness > bar and retest_fitness > bar
 
 
 def retest_candidate_evaluation(env, mutator, candidate_path, max_frames, action_repeat):

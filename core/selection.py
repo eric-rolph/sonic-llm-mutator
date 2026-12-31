@@ -26,6 +26,17 @@ class Candidate:
         )
 
 
+def promotion_confirmed(original_fitness, retest_fitness, bar):
+    """A would-be promotion is only confirmed when the candidate beats the bar on
+    BOTH the original evaluation and a retest.
+
+    Evaluation has run-to-run variance (observed live: the same policy scoring
+    54397 or 50541 depending on get_action timing under load), so a single lucky
+    eval must not become the champion.
+    """
+    return original_fitness > bar and retest_fitness > bar
+
+
 def select_candidate(candidates, bar, retest):
     """Return the best confirmed candidate or, on stagnation, the best attempt.
 
@@ -56,7 +67,7 @@ def select_candidate(candidates, bar, retest):
             else:
                 if second.fitness < first.fitness:
                     result = second
-                if result.fitness <= bar:
+                if not promotion_confirmed(first.fitness, second.fitness, bar):
                     decision = "Gain lost"
                 else:
                     decision = "Confirmed"

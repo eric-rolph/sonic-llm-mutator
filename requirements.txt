@@ -11,6 +11,8 @@
 # which the runtime auto-detects (SONIC_RETRO_BACKEND=auto):
 #     pip install stable-retro
 gym-retro>=0.8.0
+# gym-retro calls gym.utils.seeding.hash_seed, removed in newer Gym.
+gym==0.23.1
 
 # --- Numeric / vision -------------------------------------------------------
 numpy>=1.21,<2.0          # numpy 2.0 requires Python >= 3.9

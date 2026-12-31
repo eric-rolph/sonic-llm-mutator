@@ -68,7 +68,21 @@ class EvolutionHistory:
             if os.path.exists(temp_path):
                 os.remove(temp_path)
 
-    def log_generation(self, generation, policy_file, fitness, failure_reason, screenshot_path, llm_reasoning, stagnation_counter=0, components=None, max_frames=None, *, promoted=None, selection=None):
+    def log_generation(
+        self,
+        generation,
+        policy_file,
+        fitness,
+        failure_reason,
+        screenshot_path,
+        llm_reasoning,
+        stagnation_counter=0,
+        components=None,
+        max_frames=None,
+        *,
+        promoted=None,
+        selection=None,
+    ):
         # Archive the policy file
         timestamp = int(time.time())
         archive_name = f"gen_{generation}_{timestamp}.py"

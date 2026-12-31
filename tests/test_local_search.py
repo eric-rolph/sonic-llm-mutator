@@ -79,6 +79,34 @@ class LocalSearchTests(unittest.TestCase):
         self.assertIn("# SEARCH_GUARD", self.champion.read_text())
         self.assertEqual(self.champion.read_text(), Path(entry["archive_path"]).read_text())
 
+    def test_hybrid_restart_recovers_after_failed_retest(self):
+        policies = [[(BASE.replace("RIGHT", move), "mutation")] for move in ("LEFT", "B")]
+
+        # First run crashes during confirmation. Next run's smaller improvement
+        # must still win, with the correct archive and threshold.
+        def episode(score):
+            return score, 10, 100, "episode ended", None, [], {"distance": score}
+
+        episodes = [episode(20), episode(100), RuntimeError("retest failed"), episode(20), episode(50), episode(45)]
+        with patch("emulator.sonic_env.SonicEnvWrapper", side_effect=lambda **_: ScriptedEnv()), patch.object(
+            main, "MutatorClient"
+        ) as client, patch.object(main, "generate_candidates", side_effect=policies), patch.object(
+            main, "evaluate_policy", side_effect=episodes
+        ):
+            # No retro installation or model endpoint required.
+            for _ in range(2):
+                main.run_evaluation_loop(generations=1, video=False)
+        rejected, accepted = json.loads(Path("artifacts/history.json").read_text())
+        self.assertFalse(rejected["promoted"])
+        self.assertEqual(rejected["fitness"], 100)
+        self.assertEqual(rejected["selection"]["candidates"][0]["decision"], "Retest unavailable")
+        self.assertEqual(accepted["selection"]["threshold"], 20)
+        self.assertEqual(accepted["fitness"], 45)
+        self.assertTrue(accepted["promoted"])
+        self.assertEqual(self.champion.read_text(), policies[1][0][0])
+        self.assertEqual(self.champion.read_text(), Path(accepted["archive_path"]).read_text())
+        client.return_value.extract_and_save_skills.assert_called_once_with(self.champion.read_text())
+
     def test_local_search_skips_prior_trials_only_at_the_same_budget(self):
         frontier = {"frontier": FRONTIER, "trace": []}
         batch = main.local_candidates(BASE, frontier, [], [], 10, 30)

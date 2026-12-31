@@ -55,8 +55,14 @@ def selection_rows(entry):
         decision = trial.get("decision")
         if trial.get("slot") == selection.get("selected") and entry.get("promoted"):
             decision = "Promoted"
-        rows.append({"Candidate": trial.get("slot"), "First": trial.get("first"),
-                     "Retest": trial.get("retest"), "Decision": decision})
+        rows.append(
+            {
+                "Candidate": trial.get("slot"),
+                "First": trial.get("first"),
+                "Retest": trial.get("retest"),
+                "Decision": decision,
+            }
+        )
     return rows
 
 
@@ -77,7 +83,7 @@ def is_new_champion(history):
 def run_liveness(latest_entry, now=None):
     """({'text', 'stale', 'minutes'}) describing how fresh the run data is.
 
-    Without this, a crashed run is indistinguishable from a live one â€” the
+    Without this, a crashed run is indistinguishable from a live one — the
     dashboard said "making steady progress" forever (agency review).
     """
     now = time.time() if now is None else now
@@ -107,17 +113,17 @@ def stagnation_status(count):
     except (TypeError, ValueError):
         count = 0
     if count == 0:
-        return {"level": "success", "text": "Progressing â€” the latest generation improved the champion."}
+        return {"level": "success", "text": "The latest generation improved the working policy."}
     if count < 5:
         return {"level": "info", "text": f"{count} generation(s) without improvement."}
     if count < 10:
         return {
             "level": "warning",
-            "text": f"{count} generations without improvement â€” the mutator is grinding at a hard frontier.",
+            "text": f"The working policy has held its lead for {count} generations.",
         }
     return {
         "level": "error",
-        "text": f"{count} generations without improvement â€” a stagnation-escape strategy shift is due.",
+        "text": f"No improvement for {count} generations. Check which moves have been tried.",
     }
 
 
@@ -125,7 +131,7 @@ def frontier_summary(components):
     """The champion's current wall as a glanceable dict, or None.
 
     ``components.frontier`` carries the authoritative (zone, act, x); this was
-    the review's top finding â€” the user's core question ("WHERE does it die?")
+    the review's top finding — the user's core question ("WHERE does it die?")
     was answered nowhere on the page.
     """
     frontier = (components or {}).get("frontier")
@@ -195,10 +201,12 @@ def chart_caption(history):
     best = champion_entry(history)
     record = (
         f"Champion fitness {float(best['fitness']):,.0f} (gen {best.get('generation', '?')}). "
-        if best else "No confirmed promotion yet. "
+        if best
+        else "No confirmed promotion yet. "
     )
     return (
-        record + f"Latest attempt {latest.get('fitness', 0):,.0f} (gen {latest.get('generation', '?')}). "
+        record
+        + f"Latest attempt {latest.get('fitness', 0):,.0f} (gen {latest.get('generation', '?')}). "
         + stagnation_status(latest.get("stagnation_counter", 0))["text"]
     )
 
@@ -226,10 +234,7 @@ def video_caption(kind, entry):
     """Identity caption for a video player ('which gen, what fitness?')."""
     if not isinstance(entry, dict):
         return f"{kind}: no run recorded yet"
-    return (
-        f"{kind} â€” generation {entry.get('generation', '?')}, "
-        f"fitness {entry.get('fitness', 0):,.0f}"
-    )
+    return f"{kind} — generation {entry.get('generation', '?')}, fitness {entry.get('fitness', 0):,.0f}"
 
 
 def diagnosis_freshness(report, now=None):
