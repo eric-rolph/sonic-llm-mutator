@@ -9,6 +9,8 @@ and turn raw pipeline artifacts into glanceable signals.
 import re
 import time
 
+from core.history import best_promotion
+
 # Sonic 1 zone order; acts are 0-based in RAM.
 ZONE_NAMES = ("Green Hill", "Marble", "Spring Yard", "Labyrinth", "Star Light", "Scrap Brain")
 
@@ -16,12 +18,13 @@ ZONE_NAMES = ("Green Hill", "Marble", "Spring Yard", "Labyrinth", "Star Light", 
 # take ~1-5 minutes depending on diagnosis/LLM latency.
 STALE_AFTER_SECONDS = 600
 
-_GUARD_MARKER = re.compile(r"# (FRONTIER|DIAGNOSIS|LLM)_GUARD zone=(-?\d+) act=(-?\d+) x=(-?\d+)")
+_GUARD_MARKER = re.compile(r"# (FRONTIER|DIAGNOSIS|LLM|SEARCH)_GUARD zone=(-?\d+) act=(-?\d+) x=(-?\d+)")
 
 _GUARD_KIND_LABELS = {
     "FRONTIER": "recovery move",
     "DIAGNOSIS": "verified escape",
     "LLM": "proposed move",
+    "SEARCH": "local search",
 }
 
 
@@ -38,9 +41,54 @@ def zone_act_label(zone, act):
 
 
 def champion_entry(history):
-    """The highest-fitness generation entry, or None."""
-    entries = [e for e in history or [] if isinstance(e, dict)]
-    return max(entries, key=lambda e: e.get("fitness", float("-inf")), default=None)
+    """The highest promoted score, retaining pre-decision log support."""
+    return best_promotion(history)
+
+
+def selection_rows(entry):
+    """Show the two scores and exact decision for each proposed slot."""
+    selection = (entry or {}).get("selection") or {}
+    rows = []
+    for trial in selection.get("candidates", []):
+        if not isinstance(trial, dict):
+            continue
+        decision = trial.get("decision")
+        if trial.get("slot") == selection.get("selected") and entry.get("promoted"):
+            decision = "Promoted"
+        rows.append(
+            {
+                "Candidate": trial.get("slot"),
+                "First": trial.get("first"),
+                "Retest": trial.get("retest"),
+                "Decision": decision,
+            }
+        )
+    return rows
+
+
+def sweep_caption(selection):
+    """Summarize the emulator experiments behind this generation."""
+    stats = (selection or {}).get("sweep")
+    if not stats:
+        return None
+    label = "Cached replays" if stats.get("cached") else "Emulator replays"
+    verified = stats.get("verified", 0)
+    result = (
+        f"{label} at x={stats.get('frontier_x', '?')} · "
+        f"{stats.get('standard', 0)} standard · {stats.get('refinements', 0)} timing variations · "
+        f"{verified} verified {'escape' if verified == 1 else 'escapes'}"
+    )
+    if stats.get("errors"):
+        result += f" · {stats['errors']} replay errors"
+    elif not stats.get("complete"):
+        result += " · incomplete"
+    return result
+
+
+def has_video(entry, champion=False):
+    """Older histories do not track recording status."""
+    selection = (entry or {}).get("selection") or {}
+    return selection.get("video", True) and (not champion or selection.get("champion_video", True))
 
 
 def is_new_champion(history):
@@ -84,17 +132,17 @@ def stagnation_status(count):
     except (TypeError, ValueError):
         count = 0
     if count == 0:
-        return {"level": "success", "text": "Progressing — the latest generation improved the champion."}
+        return {"level": "success", "text": "The latest generation improved the working policy."}
     if count < 5:
         return {"level": "info", "text": f"{count} generation(s) without improvement."}
     if count < 10:
         return {
             "level": "warning",
-            "text": f"{count} generations without improvement — the mutator is grinding at a hard frontier.",
+            "text": f"The working policy has held its lead for {count} generations.",
         }
     return {
         "level": "error",
-        "text": f"{count} generations without improvement — a stagnation-escape strategy shift is due.",
+        "text": f"No improvement for {count} generations. Check which moves have been tried.",
     }
 
 
@@ -152,19 +200,15 @@ def chart_series(history, window=200):
     all recent signal under attempt noise once the completion bonus flattened
     the scale (agency review).
     """
-    entries = [e for e in history or [] if isinstance(e, dict)][-max(1, int(window)):]
+    entries = [e for e in history or [] if isinstance(e, dict)]
     generations, attempts, champions = [], [], []
-    # The staircase must account for records set BEFORE the window.
-    running_max = float("-inf")
-    for entry in (history or [])[: max(0, len(history or []) - len(entries))]:
-        if isinstance(entry, dict):
-            running_max = max(running_max, entry.get("fitness", float("-inf")))
-    for entry in entries:
-        fitness = entry.get("fitness", 0)
-        running_max = max(running_max, fitness)
+    limit = max(1, int(window))
+    champion = best_promotion(entries[:-limit])
+    for entry in entries[-limit:]:
+        champion = best_promotion((champion, entry))
         generations.append(entry.get("generation"))
-        attempts.append(fitness)
-        champions.append(running_max)
+        attempts.append(entry.get("fitness", 0))
+        champions.append(float(champion["fitness"]) if champion else None)
     return {"generation": generations, "attempt": attempts, "champion": champions}
 
 
@@ -173,12 +217,16 @@ def chart_caption(history):
     if not history:
         return "No generations recorded yet."
     latest = history[-1]
-    best = champion_entry(history) or {}
-    stagnation = stagnation_status(latest.get("stagnation_counter", 0))
+    best = champion_entry(history)
+    record = (
+        f"Champion fitness {float(best['fitness']):,.0f} (gen {best.get('generation', '?')}). "
+        if best
+        else "No confirmed promotion yet. "
+    )
     return (
-        f"Champion fitness {best.get('fitness', 0):,.0f} (gen {best.get('generation', '?')}); "
-        f"latest attempt {latest.get('fitness', 0):,.0f} (gen {latest.get('generation', '?')}). "
-        + stagnation["text"]
+        record
+        + f"Latest attempt {latest.get('fitness', 0):,.0f} (gen {latest.get('generation', '?')}). "
+        + stagnation_status(latest.get("stagnation_counter", 0))["text"]
     )
 
 
@@ -205,10 +253,7 @@ def video_caption(kind, entry):
     """Identity caption for a video player ('which gen, what fitness?')."""
     if not isinstance(entry, dict):
         return f"{kind}: no run recorded yet"
-    return (
-        f"{kind} — generation {entry.get('generation', '?')}, "
-        f"fitness {entry.get('fitness', 0):,.0f}"
-    )
+    return f"{kind} — generation {entry.get('generation', '?')}, fitness {entry.get('fitness', 0):,.0f}"
 
 
 def diagnosis_freshness(report, now=None):

@@ -13,7 +13,7 @@ An AI model writes a Python program that plays Sonic the Hedgehog, watches it fa
 
 - Your own Sonic the Hedgehog (Genesis) ROM. None is included.
 - Linux, WSL or Docker with Python 3.10–3.12. Native Windows works only with an older setup.
-- For evolving new players: a local code model, plus a vision model that is either local or in the cloud.
+- For AI mutations, a code model and a vision model. You can also [search for recovery moves without a model](#search-without-a-model).
 - `ffmpeg`, if you want the dashboard to show videos of the runs.
 
 ## Setup
@@ -66,6 +66,21 @@ The container reaches a model server on your own machine at `http://host.docker.
    python -m retro.import /path/to/your/roms
    ```
 
+### Search without a model
+
+After installing the emulator and importing your ROM, try a short search with the included policy. This writes to the same working policy, champion, population and history as normal training. Use a separate checkout if you want an independent experiment.
+
+```bash
+python main.py --model-free --generations 5 --frames 12000 --candidates 4 --no-video
+```
+
+On the Windows setup, run `.\run_pipeline.ps1 -ModelFree -Generations 5 -Candidates 4 -NoVideo`.
+
+- The loop measures where progress stopped. It first tries moves that worked in emulator replays and a recovery move for repeated stalls. It then varies where the policy starts a jump, roll or run and how long it holds the buttons.
+- Each candidate changes one small section of the route. The loop tests it from the start and retests potential winners. It remembers tested policies for that frame budget across restarts and stops early when it runs out of moves.
+- No model configuration, network inference, vision polling or model-generated repairs are needed. The policy receives `UNKNOWN` for vision context. The emulator and normal Python dependencies are still required. Leave out `--model-free` to continue with AI mutations.
+- `--no-video` skips movie recording and rendering in either mode. Failure screenshots and diagnosis snapshots still work.
+
 ### Configure model endpoints
 
 The loop uses two models, each behind any OpenAI-compatible `/v1` address. The `MICRO` model rewrites code. The `MACRO` model also looks at pictures of the failure.
@@ -108,6 +123,22 @@ streamlit run dashboard.py
 ```
 
 ![The dashboard: videos of the champion and the latest attempt, a fitness graph over 240 generations and the change in the generated code](docs/dashboard.png)
+
+### How recovery search works
+
+When the policy gets stuck or loses a life, the emulator saves moments from the approach. The search replays up to 16 standard moves from each of four saved positions. If these moves fall short, it tries up to 12 timing variations across the two most promising jumps. It moves the button press 1, 3 or 8 frames earlier or later. An input must get past the previous limit and survive another 90 frames before it qualifies for a full run.
+
+The dashboard shows the standard attempts, timing variations, verified escapes and replay errors for each new generation. Cached results are labeled. In model-assisted runs, if a replay succeeds but the resulting policy still fails to improve after three more generations at that obstacle, the vision model can investigate alternatives. This may make a paid request. Model-free runs never take that step.
+
+Each experiment runs inside the emulator worker. On the 16 standard inputs with screenshots disabled, the test fixture required 16 worker requests, down from 10,023. Both runs produced identical escape records. This measures communication overhead only. Run the regression check without a ROM using `python -m unittest tests.test_replay_search`.
+
+### How a candidate wins
+
+A candidate has to beat the working policy twice. The loop retests candidates in descending order of first score and ranks them by the lower of their two scores. It skips a retest once the first score cannot beat the confirmed leader. For example, with a threshold of 80, a policy scoring 110 then 85 loses to one scoring 100 then 95. A third policy scoring 90 needs no retest.
+
+The dashboard shows both scores, skipped duplicates, failed retests and the decision for each slot. The frontier follows the working policy. The latest attempt can differ from it. A missing emulator now stops the run before any model requests.
+
+New entries in `artifacts/history.json` record `promoted` and a `selection` object. Only promotions can set records or raise the threshold after restart. The threshold uses the current baseline and promotions with a matching frame budget. Older entries without an explicit decision keep their historical ranking unless they record a policy error. Unknown frame budgets remain eligible for compatibility.
 
 ## How it works
 
@@ -191,7 +222,7 @@ Trade-off: an in-loop VLM needs no training and generalizes zero-shot to new gam
 1. **Policy preflight validation**: Before importing generated Python, an AST validator checks syntax, requires a top-level `get_action(state)`, restricts imports to `policies.skills`, rejects executable top-level statements, and blocks filesystem/code-execution builtins. Invalid candidates score `0.0`.
 2. **Bounded validator repair**: A candidate failing preflight is archived with its validator error and sent to the local code model for one repair pass. The repaired code is validated once and never recurses or calls the vision tier.
 3. **Runaway-policy timeout**: Each policy runs in its own child process (`core/policy_runner.py`) with a memory cap and a hard wall-clock timeout on every `get_action` call, so infinite loops fail cleanly instead of hanging.
-4. **Video buffer flushing**: Calls an extra `env.reset()` before teardown so `.bk2` recordings flush cleanly to disk even on early termination.
+4. **Video buffer flushing**: Closes each movie before ranking and renders the episode that supplied the selected score. Backends without explicit recording controls use a reset to flush the movie.
 5. **Prompt cache breaking**: Seeds mutator prompts with a randomized token to prevent local LLMs from looping on cached prompt prefixes.
 
 ## Security

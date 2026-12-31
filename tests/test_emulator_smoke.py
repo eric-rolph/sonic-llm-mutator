@@ -60,6 +60,33 @@ class EmulatorSmokeTests(unittest.TestCase):
         finally:
             env.close()
 
+    def test_recordings_follow_the_selected_episode(self):
+        from emulator.sonic_env import SonicEnvWrapper
+        from main import finish_recording
+
+        with tempfile.TemporaryDirectory() as tmp:
+            raw = os.path.join(tmp, "raw")
+            os.makedirs(raw)
+            env = SonicEnvWrapper(game="Airstriker-Genesis", state="Level1", record_path=raw)
+            try:
+                for frames in (12, 50, 16):
+                    env.reset()
+                    for _ in range(frames):
+                        env.step(action_string_to_array("B"))
+                    path = finish_recording(env, raw, os.path.join(tmp, f"{frames}.bk2"))
+                    self.assertIsNotNone(path)
+                    movie = env.module.Movie(path)
+                    try:
+                        count = 0
+                        while movie.step():
+                            count += 1
+                        # Retro may include reset frames in the movie.
+                        self.assertTrue(frames <= count <= frames + 2, (frames, count))
+                    finally:
+                        movie.close()
+            finally:
+                env.close()
+
     def test_savestate_round_trip_restores_emulator_state(self):
         # Savestates are the foundation of agentic failure diagnosis: capture,
         # diverge for 30 frames, restore, and the authoritative variables must
@@ -94,7 +121,7 @@ class EmulatorSmokeTests(unittest.TestCase):
         # savestate captured by the training env, and run experiments on it.
         import tempfile
 
-        from core.diagnosis import ProcessDiagnosisEnv
+        from core.diagnosis import VERIFY_SETTLE_FRAMES, ProcessDiagnosisEnv
         from emulator.sonic_env import SonicEnvWrapper
 
         training_env = SonicEnvWrapper(game="Airstriker-Genesis", state="Level1", record_path=None)
@@ -115,6 +142,21 @@ class EmulatorSmokeTests(unittest.TestCase):
 
                 obs, reward, done, info = diagnosis_env.step(action_string_to_array("B"))
                 self.assertIsNone(obs)  # frame stripped at the process boundary
+
+                # Compare a whole worker-side experiment to ordinary
+                # stepping on the real backend, starting from the same save.
+                segments = [{"actions": "RIGHT", "frames": 10}, {"actions": "B", "frames": 5}]
+                replay = diagnosis_env.replay(saved, segments)
+
+                for segment in segments:
+                    for _ in range(segment["frames"]):
+                        training_env.step(action_string_to_array(segment["actions"]))
+                for _ in range(VERIFY_SETTLE_FRAMES):
+                    training_env.step(action_string_to_array("B"))
+                self.assertEqual(replay["settle_frames"], VERIFY_SETTLE_FRAMES)
+                reference = training_env.get_state()
+                for key, value in replay["end"].items():
+                    self.assertEqual(value, reference[key], key)
 
                 with tempfile.TemporaryDirectory() as tmp:
                     shot = os.path.join(tmp, "diag.png")

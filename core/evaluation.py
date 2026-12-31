@@ -103,7 +103,7 @@ def evaluate_policy(env, policy, mutator, max_frames=5000, verbose=True, action_
     # an endpoint with the code model: the polls would compete for the same local
     # model and rarely finish before a fast headless eval ends. The death-frame
     # analysis on a fatal failure is unaffected either way.
-    proactive_vision = os.environ.get("SONIC_PROACTIVE_VISION", "1") != "0"
+    proactive_vision = mutator is not None and os.environ.get("SONIC_PROACTIVE_VISION", "1") != "0"
 
     try:
         runner = PolicyRunner(policy)

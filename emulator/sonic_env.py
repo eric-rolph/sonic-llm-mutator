@@ -174,8 +174,22 @@ class SonicEnvWrapper:
             "level_end_bonus": self.info.get('level_end_bonus', 0),
         }
 
+    def flush_recording(self, directory):
+        """Close the current movie without opening a blank episode if possible."""
+        backend = getattr(self.env, "unwrapped", self.env)
+        if not (hasattr(backend, "stop_record") and hasattr(backend, "auto_record")):
+            return False
+        backend.stop_record()
+        backend.auto_record(directory)
+        return True
+
     def close(self):
-        self.env.close()
+        backend = getattr(self.env, "unwrapped", self.env)
+        try:
+            if getattr(backend, "movie", None) is not None and hasattr(backend, "stop_record"):
+                backend.stop_record()
+        finally:
+            self.env.close()
 
 if __name__ == "__main__":
     env = SonicEnvWrapper()

@@ -1,8 +1,35 @@
 import json
+import math
 import os
 import shutil
 import tempfile
 import time
+
+
+def best_promotion(entries, max_frames=None):
+    """Share the record rule between resume and the dashboard.
+
+    Old logs lack a decision. Keep their historical ranking unless the
+    evaluation explicitly recorded an error. Unknown budgets remain eligible.
+    """
+    best = None
+    high = -math.inf
+    for entry in entries or []:
+        if not isinstance(entry, dict) or entry.get("promoted", True) is not True:
+            continue
+        components = entry.get("components") or {}
+        if not isinstance(components, dict) or components.get("runtime_error") or components.get("load_error"):
+            continue
+        try:
+            score = float(entry["fitness"])
+            if max_frames is not None and entry.get("max_frames") is not None:
+                if int(entry["max_frames"]) != max_frames:
+                    continue
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+        if math.isfinite(score) and score > high:
+            best, high = entry, score
+    return best
 
 
 class EvolutionHistory:
@@ -41,7 +68,21 @@ class EvolutionHistory:
             if os.path.exists(temp_path):
                 os.remove(temp_path)
 
-    def log_generation(self, generation, policy_file, fitness, failure_reason, screenshot_path, llm_reasoning, stagnation_counter=0, components=None, max_frames=None):
+    def log_generation(
+        self,
+        generation,
+        policy_file,
+        fitness,
+        failure_reason,
+        screenshot_path,
+        llm_reasoning,
+        stagnation_counter=0,
+        components=None,
+        max_frames=None,
+        *,
+        promoted=None,
+        selection=None,
+    ):
         # Archive the policy file
         timestamp = int(time.time())
         archive_name = f"gen_{generation}_{timestamp}.py"
@@ -65,6 +106,10 @@ class EvolutionHistory:
             # resolve_working_fitness_floor in main.py).
             "max_frames": max_frames,
         }
+        if promoted is not None:
+            entry["promoted"] = promoted
+        if selection is not None:
+            entry["selection"] = selection
         self.history.append(entry)
         self._save_history()
 

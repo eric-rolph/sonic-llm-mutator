@@ -171,6 +171,7 @@ class FailureSnapshotRing:
         manifest = {
             "failure_reason": str(failure_reason or ""),
             "created_at": int(time.time()),
+            "created_ns": time.time_ns(),
             "failure": failure,
             "snapshots": [],
         }
@@ -240,7 +241,7 @@ def window_key(window):
     """Cache identity for one persisted window (changes when re-persisted)."""
     if not window:
         return None
-    return f"{window.get('directory', '')}:{window.get('created_at', 0)}:{window.get('failure_reason', '')}"
+    return f"{window.get('directory', '')}:{window.get('created_ns', window.get('created_at', 0))}:{window.get('failure_reason', '')}"
 
 
 def _default_child_env():
@@ -256,6 +257,61 @@ def _import_callable(spec):
     return getattr(module, attribute)
 
 
+def _replay(env, state_bytes, segments):
+    """Execute one bounded experiment where the emulator lives.
+
+    The worker keeps the frame observations. Only boundaries and the outcome
+    cross the queue, including any death during the final survival check.
+    The in-process test backend uses this same implementation.
+    """
+    if (
+        not 1 <= len(segments) <= SEQUENCE_MAX_SEGMENTS
+        or any(not isinstance(s["frames"], int) or s["frames"] < 1 for s in segments)
+        or sum(s["frames"] for s in segments) > SEQUENCE_MAX_FRAMES
+    ):
+        raise ValueError("Invalid replay length")
+
+    env.load_emulator_state(state_bytes)
+    start = current = _info_subset(env.get_state())
+    max_x = start["x_pos"]
+    died = ended = False
+    played = []
+    settled = 0
+    jump_gain = None
+    for index, segment in enumerate(segments):
+        action = action_string_to_array(segment["actions"])
+        if action[0] and jump_gain is None:
+            launch_x = current["x_pos"]
+            jump_gain = 0
+        step = dict(actions=segment["actions"], frames=0, start_x=current["x_pos"], start_y=current["y_pos"])
+        played.append(step)
+        hold = segment["frames"]
+        extra = VERIFY_SETTLE_FRAMES if index == len(segments) - 1 else 0
+        for frame in range(hold + extra):
+            previous_lives = current["lives"]
+            _, _, done, _ = env.step(action)
+            current = _info_subset(env.get_state())
+            if frame < hold:
+                step["frames"] += 1
+            else:
+                settled += 1
+            # A later act uses a different coordinate system.
+            if current["zone"] == start["zone"] and current["act"] == start["act"]:
+                max_x = max(max_x, current["x_pos"])
+                if jump_gain is not None:
+                    jump_gain = max(jump_gain, current["x_pos"] - launch_x)
+            # Compare successive frames. A 1-up can hide a subsequent loss
+            # when comparing only against the starting life count.
+            died = current["lives"] < previous_lives
+            ended = bool(done) and not died
+            if died or ended:
+                break
+        if died or ended:
+            break
+    return dict(start=start, end=current, max_x=max_x, died=died,
+                ended=ended, segments=played, settle_frames=settled, jump_gain=jump_gain)
+
+
 def _diagnosis_env_worker(factory_spec, request_queue, response_queue):
     try:
         env = _import_callable(factory_spec)()
@@ -269,7 +325,12 @@ def _diagnosis_env_worker(factory_spec, request_queue, response_queue):
             break
         method, args, kwargs = request
         try:
-            result = getattr(env, method)(*args, **kwargs)
+            if method == "replay":
+                result = _replay(env, *args, **kwargs)
+            elif method in DIAGNOSIS_ENV_METHODS:
+                result = getattr(env, method)(*args, **kwargs)
+            else:
+                raise AttributeError(method)
             if method == "step":
                 # The observation frame is heavy to pickle and diagnosis only
                 # reads RAM state plus screenshots the child writes to disk.
@@ -328,6 +389,10 @@ class ProcessDiagnosisEnv:
         if status == "error":
             raise RuntimeError(payload)
         return payload
+
+    def replay(self, state_bytes, segments):
+        """One request covers seek, all inputs, and the survival check."""
+        return self._call("replay", state_bytes, segments)
 
     def __getattr__(self, name):
         # Forward exactly the declared emulator methods to the worker. Adding a
@@ -515,85 +580,9 @@ class DiagnosisSession:
             return {"ok": False, "text": "No savestates are available in this window.", "screenshot": None}
         try:
             hold = max(1, min(int(hold_frames), TRY_ACTIONS_MAX_FRAMES))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             hold = 60
-        try:
-            env = self._seek(snapshot)
-            start = _info_subset(env.get_state())
-            action = action_string_to_array(actions)
-            max_x = start["x_pos"]
-            frames_done = 0
-            ended_early = False
-            died = False
-            # Per-frame decrement detection: comparing against the START lives
-            # lets a mid-experiment 1-up mask a later death (3 -> 4 -> 3 still
-            # >= start), verifying a fatal trajectory (agency review).
-            prev_lives = start["lives"]
-            for _ in range(hold):
-                obs, reward, done, info = env.step(action)
-                frames_done += 1
-                current = _info_subset(env.get_state())
-                max_x = max(max_x, current["x_pos"])
-                if current["lives"] < prev_lives:
-                    died = True
-                    break
-                prev_lives = current["lives"]
-                if done:
-                    ended_early = True
-                    break
-            # Settle: keep holding the same input to prove the escape is
-            # SURVIVABLE, not a doomed arc whose death lands past the horizon.
-            settle_done = 0
-            if not died and not ended_early:
-                for _ in range(VERIFY_SETTLE_FRAMES):
-                    obs, reward, done, info = env.step(action)
-                    settle_done += 1
-                    current = _info_subset(env.get_state())
-                    max_x = max(max_x, current["x_pos"])
-                    if current["lives"] < prev_lives:
-                        died = True
-                        break
-                    prev_lives = current["lives"]
-                    if done:
-                        ended_early = True
-                        break
-            end = _info_subset(env.get_state())
-            shot = self._take_screenshot(env, f"try_{snapshot['frame']}")
-            offset = self.failure_frame() - int(snapshot.get("frame", 0))
-            passed_frontier_x = (
-                max_x > self.frontier_x()
-                and not died
-                and not ended_early
-                and self._matches_failure_act(start)
-            )
-            if passed_frontier_x:
-                self.verified_experiments.append(
-                    {
-                        "zone": start["zone"],
-                        "act": start["act"],
-                        "start_x": start["x_pos"],
-                        "actions": str(actions),
-                        "hold_frames": frames_done,
-                        # The settle is part of the SURVIVED trajectory: guards
-                        # replay it too before handing back to the base policy.
-                        "settle_frames": settle_done,
-                        "max_x": max_x,
-                        "frames_before_failure": offset,
-                    }
-                )
-            text = (
-                f"Held '{actions}' for {frames_done} frames starting {offset} frames before the failure. "
-                f"x: {start['x_pos']} -> {end['x_pos']} (max {max_x}), y: {start['y_pos']} -> {end['y_pos']}, "
-                f"rings: {start['rings']} -> {end['rings']}, lives: {start['lives']} -> {end['lives']}. "
-                f"Beat the run's furthest progress (frontier x={self.frontier_x()}) AND survived: "
-                f"{'YES — VERIFIED ESCAPE, this input will be compiled into a candidate policy' if passed_frontier_x else 'no'}."
-                + (" Sonic DIED on this trajectory — not a survivable escape." if died else "")
-                + (" The episode ended during this experiment (death or level end)." if ended_early else "")
-            )
-            return {"ok": True, "text": text, "screenshot": shot, "passed_frontier_x": passed_frontier_x}
-        except Exception as e:
-            self._drop_env()
-            return {"ok": False, "text": f"try_actions failed: {type(e).__name__}: {e}", "screenshot": None}
+        return self._experiment(snapshot, [{"actions": str(actions), "frames": hold}], sequence=False)
 
     def try_action_sequence(self, frames_before_failure, segments):
         """Play a timed input sequence — the tool single holds cannot express.
@@ -609,12 +598,14 @@ class DiagnosisSession:
 
         normalized = []
         total_frames = 0
-        for segment in list(segments or [])[:SEQUENCE_MAX_SEGMENTS]:
+        if not isinstance(segments, (list, tuple)):
+            return {"ok": False, "text": "Expected a list of segments.", "screenshot": None}
+        for segment in segments[:SEQUENCE_MAX_SEGMENTS]:
             if not isinstance(segment, dict):
                 continue
             try:
                 frames = max(1, int(segment.get("frames", 0)))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 continue
             frames = min(frames, SEQUENCE_MAX_FRAMES - total_frames)
             if frames <= 0:
@@ -622,101 +613,81 @@ class DiagnosisSession:
             normalized.append({"actions": str(segment.get("actions", "")), "frames": frames})
             total_frames += frames
         if not normalized:
-            return {"ok": False, "text": "No valid segments given. Each segment needs actions and frames.", "screenshot": None}
+            return {
+                "ok": False,
+                "text": "No valid segments given. Each segment needs actions and frames.",
+                "screenshot": None,
+            }
 
+        return self._experiment(snapshot, normalized, sequence=True)
+
+    def _experiment(self, snapshot, segments, sequence):
+        tool = "try_action_sequence" if sequence else "try_actions"
         try:
-            env = self._seek(snapshot)
-            start = _info_subset(env.get_state())
-            max_x = start["x_pos"]
-            ended_early = False
-            died = False
-            prev_lives = start["lives"]  # per-frame decrement detection (see try_actions)
-            played = []
-            for segment in normalized:
-                segment_start = _info_subset(env.get_state())
-                action = action_string_to_array(segment["actions"])
-                frames_done = 0
-                for _ in range(segment["frames"]):
-                    obs, reward, done, info = env.step(action)
-                    frames_done += 1
-                    current = _info_subset(env.get_state())
-                    max_x = max(max_x, current["x_pos"])
-                    if current["lives"] < prev_lives:
-                        died = True
-                        break
-                    prev_lives = current["lives"]
-                    if done:
-                        ended_early = True
-                        break
-                played.append(
-                    {
-                        "actions": segment["actions"],
-                        "frames": frames_done,
-                        "start_x": segment_start["x_pos"],
-                        "start_y": segment_start["y_pos"],
-                    }
-                )
-                if ended_early or died:
-                    break
+            env = self._ensure_env()
+            with open(snapshot["path"], "rb") as f:
+                state_bytes = f.read()
+            if isinstance(env, ProcessDiagnosisEnv):
+                replay = env.replay(state_bytes, segments)
+            else:
+                replay = _replay(env, state_bytes, segments)
+            tag = "seq" if sequence else "try"
+            shot = self._take_screenshot(env, f"{tag}_{snapshot['frame']}")
+            offset = self.failure_frame() - int(snapshot["frame"])
+            start, end = replay["start"], replay["end"]
+            played = replay["segments"]
+            survived = not replay["died"] and not replay["ended"]
+            comparable = self._matches_failure_act(start)
+            passed = survived and comparable and replay["max_x"] > self.frontier_x()
+            if passed:
+                experiment = {
+                    "zone": start["zone"],
+                    "act": start["act"],
+                    "start_x": start["x_pos"],
+                    "actions": played[0]["actions"],
+                    "hold_frames": sum(p["frames"] for p in played),
+                    "settle_frames": replay["settle_frames"],
+                    "max_x": replay["max_x"],
+                    "frames_before_failure": offset,
+                }
+                if sequence:
+                    experiment["segments"] = played
+                self.verified_experiments.append(experiment)
 
-            # Settle with the final segment's input to prove the escape is
-            # SURVIVABLE (see VERIFY_SETTLE_FRAMES).
-            settle_done = 0
-            if not died and not ended_early and played:
-                settle_action = action_string_to_array(played[-1]["actions"])
-                for _ in range(VERIFY_SETTLE_FRAMES):
-                    obs, reward, done, info = env.step(settle_action)
-                    settle_done += 1
-                    current = _info_subset(env.get_state())
-                    max_x = max(max_x, current["x_pos"])
-                    if current["lives"] < prev_lives:
-                        died = True
-                        break
-                    prev_lives = current["lives"]
-                    if done:
-                        ended_early = True
-                        break
-
-            end = _info_subset(env.get_state())
-            shot = self._take_screenshot(env, f"seq_{snapshot['frame']}")
-            offset = self.failure_frame() - int(snapshot.get("frame", 0))
-            passed_frontier_x = (
-                max_x > self.frontier_x()
-                and not died
-                and not ended_early
-                and self._matches_failure_act(start)
-            )
-            if passed_frontier_x:
-                self.verified_experiments.append(
-                    {
-                        "zone": start["zone"],
-                        "act": start["act"],
-                        "start_x": start["x_pos"],
-                        "actions": played[0]["actions"],
-                        "segments": played,
-                        "hold_frames": sum(p["frames"] for p in played),
-                        # The settle is part of the SURVIVED trajectory: guards
-                        # replay it too before handing back to the base policy.
-                        "settle_frames": settle_done,
-                        "max_x": max_x,
-                        "frames_before_failure": offset,
-                    }
+            if sequence:
+                steps = "; ".join(
+                    f"'{p['actions']}' x{p['frames']} (from x={p['start_x']}, y={p['start_y']})" for p in played
                 )
-            steps_text = "; ".join(
-                f"'{p['actions']}' x{p['frames']} (from x={p['start_x']}, y={p['start_y']})" for p in played
-            )
+                description = f"Played sequence [{steps}]"
+            else:
+                description = f"Held '{played[0]['actions']}' for {played[0]['frames']} frames"
             text = (
-                f"Played sequence [{steps_text}] starting {offset} frames before the failure. "
-                f"x: {start['x_pos']} -> {end['x_pos']} (max {max_x}), y: {start['y_pos']} -> {end['y_pos']}. "
+                f"{description} starting {offset} frames before the failure. "
+                f"x: {start['x_pos']} -> {end['x_pos']} (max {replay['max_x']}), "
+                f"y: {start['y_pos']} -> {end['y_pos']}, rings: {start['rings']} -> {end['rings']}, "
+                f"lives: {start['lives']} -> {end['lives']}. "
                 f"Beat the run's furthest progress (frontier x={self.frontier_x()}) AND survived: "
-                f"{'YES — VERIFIED ESCAPE, this sequence will be compiled into a candidate policy' if passed_frontier_x else 'no'}."
-                + (" Sonic DIED on this trajectory — not a survivable escape." if died else "")
-                + (" The episode ended during this experiment (death or level end)." if ended_early else "")
+                f"{'YES - VERIFIED ESCAPE' if passed else 'no'}."
             )
-            return {"ok": True, "text": text, "screenshot": shot, "passed_frontier_x": passed_frontier_x}
+            if replay["died"]:
+                text += " Sonic DIED on this trajectory."
+            elif replay["ended"]:
+                text += " The episode ended during this experiment."
+            if not comparable:
+                text += " This snapshot is from a different act."
+            return {
+                "ok": True,
+                "text": text,
+                "screenshot": shot,
+                "passed_frontier_x": passed,
+                "max_x": replay["max_x"],
+                "survived": survived,
+                "comparable": comparable,
+                "jump_gain": replay["jump_gain"],
+            }
         except Exception as e:
             self._drop_env()
-            return {"ok": False, "text": f"try_action_sequence failed: {type(e).__name__}: {e}", "screenshot": None}
+            return {"ok": False, "text": f"{tool} failed: {type(e).__name__}: {e}", "screenshot": None}
 
     def close(self):
         self._drop_env()
