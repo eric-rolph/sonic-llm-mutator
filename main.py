@@ -9,6 +9,8 @@ the LLM mutator and the persistent history/population archives.
 import argparse
 import concurrent.futures
 import glob
+import hashlib
+import itertools
 import json
 import math
 import os
@@ -16,7 +18,9 @@ import random
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
+from dataclasses import replace
 
 sys.path.insert(0, os.path.abspath("."))
 
@@ -28,18 +32,20 @@ from core.diagnosis import (
 )
 from core.escape_sweep import battery_description, sweep_frontier_escapes
 from core.evaluation import build_policy_load_failure, evaluate_policy
+from core.frontier import build_diagnosis_guard_candidate as build_diagnosis_guard_candidate
+from core.frontier import build_frontier_guard_candidate as build_frontier_guard_candidate
 from core.frontier import (
-    build_diagnosis_guard_candidate,
-    build_frontier_guard_candidate,
-    experiment_position_gateable,
     new_guard_marker,
     recently_attempted_frontier_guard,
+    recovery_candidates,
+    search_candidates,
 )
 from core.fsio import atomic_write_text
-from core.history import EvolutionHistory
+from core.history import EvolutionHistory, best_promotion
 from core.policy_loader import load_policy
 from core.pool import load_pool_codes, update_pool
 from core.population import PopulationArchive
+from core.selection import Candidate, select_candidate
 from llm.mutator import MutatorClient
 
 
@@ -192,6 +198,8 @@ def maybe_diagnose_frontier(
 
     key = window_key(window)
     if cache.get("key") == key:
+        if mutator is None:
+            return cache.get("result")  # repeating an identical local sweep yields no new moves
         # Staleness is OUR OWN monotonic serve-count. The loop's
         # stagnation_counter cycles (it resets on promotion and at the
         # stagnation-escape threshold), so deltas against it can go negative
@@ -235,6 +243,11 @@ def maybe_diagnose_frontier(
             "hazard cycles) and genuinely different approaches are both worth "
             "your experiments; do not repeat the exact inputs above."
         )
+
+    if mutator is None:
+        # Local search can use the emulator sweep, never the vision tier.
+        cache.update(key=key, result=None, served=0)
+        return None
 
     session = None
     try:
@@ -345,6 +358,9 @@ def prepare_candidate_policy(candidate_path, code, reasoning, mutator, archive):
             reasoning,
         )
 
+    if mutator is None:
+        return dict(code=code, reasoning=reasoning, policy=None, load_error=original_error_text)
+
     try:
         repaired_code, repair_reasoning = mutator.repair_policy(code, original_error_text)
     except Exception as repair_error:
@@ -401,38 +417,13 @@ def generate_candidates(
     candidates_code = [None] * n_candidates
     first_llm_slot = 0
 
-    deterministic = None
-    reasoning_label = None
-    # A measured escape beats the heuristic recovery guard. Prefer experiments
-    # that compile into POSITION-faithful guards (forward run-ups / single
-    # holds) over band-anchored time replays, then the furthest measured x:
-    # live testing showed time-replay slop repeatedly missing precision jumps.
-    for experiment in sorted(
-        verified_experiments or [],
-        key=lambda e: (experiment_position_gateable(e), e.get("max_x", 0)),
-        reverse=True,
-    ):
-        guard = build_diagnosis_guard_candidate(working_code, experiment)
-        if guard is not None and not recently_attempted_frontier_guard(
-            new_guard_marker(working_code, guard), recent_history
-        ):
-            deterministic = guard
-            reasoning_label = "Diagnosed guard (verified input)"
-            break
-
-    if deterministic is None:
-        frontier_guard = build_frontier_guard_candidate(working_code, last_trace)
-        if frontier_guard is not None and not recently_attempted_frontier_guard(
-            new_guard_marker(working_code, frontier_guard),
-            recent_history,
-        ):
-            deterministic = frontier_guard
-            reasoning_label = "Deterministic frontier guard"
-
-    if n_candidates > 0 and deterministic is not None:
-        print(f"Adding deterministic candidate: {reasoning_label}.")
-        candidates_code[0] = (deterministic, reasoning_label)
-        first_llm_slot = 1
+    if n_candidates > 0:
+        for guard, label in recovery_candidates(working_code, last_trace, verified_experiments):
+            if not recently_attempted_frontier_guard(new_guard_marker(working_code, guard), recent_history):
+                print(f"Adding deterministic candidate: {label}.")
+                candidates_code[0] = (guard, label)
+                first_llm_slot = 1
+                break
 
     # max_workers=1 serialises requests so we never hammer a local LLM that
     # cannot service concurrent completions.
@@ -510,9 +501,7 @@ def derive_resume_state(history_entries):
         except (OverflowError, TypeError, ValueError):
             return default
 
-    champion_entry = max(
-        history_entries, key=lambda entry: number(entry, "fitness", -1.0, float)
-    )
+    champion_entry = best_promotion(history_entries) or {}
 
     return {
         "all_time_champion_fitness": number(champion_entry, "fitness", -1.0, float),
@@ -592,7 +581,7 @@ def retest_candidate_fitness(env, mutator, candidate_path, max_frames, action_re
     """Re-evaluate a candidate once to confirm a fitness gain reproduces.
 
     Returns the retest fitness, or None if it could not be run (the caller then
-    keeps the original single-eval decision).
+    withholds promotion).
     """
     result = retest_candidate_evaluation(
         env, mutator, candidate_path, max_frames, action_repeat
@@ -704,6 +693,132 @@ def render_candidate_video(bk2_path, mp4_path):
     return result.returncode == 0 and os.path.exists(mp4_path)
 
 
+def policy_id(code):
+    return hashlib.sha256(code.encode("utf-8")).hexdigest()[:16]  # same ID as PopulationArchive
+
+
+def local_candidates(working_code, frontier, experiments, history, max_frames, count):
+    """Continue a finite local search across restarts at this frame budget."""
+    seen = {
+        row.get("policy_id")
+        for entry in history
+        if entry.get("max_frames") == max_frames
+        for row in (entry.get("selection") or {}).get("candidates", [])
+        if isinstance(row, dict) and row.get("decision") not in ("Retest unavailable", "Retest error")
+    }
+    seen.add(policy_id(working_code))
+    proposals = itertools.chain(
+        recovery_candidates(working_code, frontier["trace"], experiments),
+        search_candidates(working_code, frontier.get("frontier")),
+    )
+    result = []
+    for code, label in proposals:
+        key = policy_id(code)
+        if key not in seen:
+            result.append((code, label))
+            seen.add(key)
+            if len(result) >= count:
+                break
+    return result
+
+
+def finish_recording(env, record_dir, destination):
+    """Reset flushes the completed movie and may open another immediately."""
+    if record_dir is None:
+        return None
+    try:
+        pattern = os.path.join(record_dir, "*.bk2")
+        if env.flush_recording(record_dir):
+            movies = glob.glob(pattern)
+        else:
+            # A reset-only backend may open a new, empty episode immediately.
+            movies = glob.glob(pattern)
+            env.reset()
+        if movies:
+            path = max(movies, key=lambda name: (os.stat(name).st_mtime_ns, name))
+            os.replace(path, destination)
+            return destination
+    except Exception as exc:
+        print(f"Could not save recording: {exc}")
+    return None
+
+
+def evaluate_generation(
+    env, mutator, population, working_code, proposals, bar, max_frames, action_repeat, record_dir, scratch
+):
+    """Keep each run's evidence separate until the final ranking is known."""
+    evaluated = []
+    seen = {}
+    skipped = []
+    markers = set()
+    for slot, (code, reasoning) in enumerate(proposals, 1):
+        path = os.path.join("policies", f"candidate_{slot - 1}.py")
+        prepared = prepare_candidate_policy(path, code, reasoning, mutator, population)
+        code, reasoning = prepared["code"], prepared["reasoning"]
+        if code == working_code or code in seen:
+            label = "Unchanged policy" if code == working_code else f"Duplicate of {seen[code]}"
+            skipped.append(dict(slot=slot, first=None, retest=None, decision=label))
+            print(f"Skipping candidate {slot}: {label}.")
+            continue
+        seen[code] = slot
+        ring = FailureSnapshotRing()
+        recording = None
+        if prepared["policy"] is None:
+            result = build_policy_load_failure(prepared["load_error"])
+        else:
+            print(f"Evaluating candidate {slot}...")
+            result = evaluate_policy(
+                env, prepared["policy"], mutator, max_frames, action_repeat=action_repeat, snapshot_sink=ring
+            )
+            recording = finish_recording(env, record_dir, os.path.join(scratch, f"{slot}.bk2"))
+        fitness, _, _, reason, shot, trace, components = result
+        print(f"Candidate {slot} fitness: {fitness:.2f}")
+        marker = new_guard_marker(working_code, code)
+        if marker:
+            components = dict(components, frontier_guard_marker=marker)
+            markers.add(marker)
+        shot = preserve_frontier_screenshot(shot, os.path.join(scratch, f"{slot}.png"))
+        evaluated.append(
+            Candidate(slot, path, code, reasoning, fitness, reason, trace, components, shot, ring, recording)
+        )
+
+    def retest(first):
+        result = retest_candidate_evaluation(env, mutator, first.path, max_frames, action_repeat)
+        if result is None:
+            return None
+        fitness, reason, shot, trace, components, ring = result
+        recording = finish_recording(env, record_dir, os.path.join(scratch, f"{first.slot}-retest.bk2"))
+        shot = preserve_frontier_screenshot(shot, os.path.join(scratch, f"{first.slot}-retest.png"))
+        if "frontier_guard_marker" in first.components:
+            components = dict(components, frontier_guard_marker=first.components["frontier_guard_marker"])
+        print(f"Candidate {first.slot} retest: {first.fitness:.2f} -> {fitness:.2f} (bar {bar:.2f})")
+        return replace(
+            first,
+            fitness=fitness,
+            reason=reason,
+            screenshot=shot,
+            trace=trace,
+            components=components,
+            ring=ring,
+            recording=recording,
+        )
+
+    if evaluated:
+        best, promoted, rows = select_candidate(evaluated, bar, retest)
+        by_slot = {row["slot"]: row for row in rows}
+        for trial in evaluated:
+            row = by_slot[trial.slot]
+            row["policy_id"] = policy_id(trial.code)
+            record_candidate_evaluation(
+                population, trial.code, trial.fitness, trial.components, trial.reason, trial.trace, trial.reasoning
+            )
+        if markers:
+            best.components = dict(best.components, frontier_guard_markers=sorted(markers))
+    else:
+        best, promoted, rows = None, False, []
+    return best, promoted, sorted(rows + skipped, key=lambda row: row["slot"])
+
+
 def run_evaluation_loop(
     max_generations=500,
     max_frames=12000,
@@ -711,26 +826,55 @@ def run_evaluation_loop(
     stagnation_limit=5,
     action_repeat=1,
     generations=None,
+    model_free=False,
+    video=True,
 ):
-    # max_frames now spans several acts (~3-4k frames each) so a strong policy
-    # can play through. Weak candidates still terminate early via stuck-detection,
-    # so the larger budget only costs wall-clock for genuinely good runs.
+    from emulator.sonic_env import SonicEnvWrapper
+
+    os.makedirs("artifacts", exist_ok=True)
+    with tempfile.TemporaryDirectory(dir="artifacts") as scratch:
+        record_dir = os.path.join(scratch, "recordings") if video else None
+        if record_dir:
+            os.makedirs(record_dir)
+        env = SonicEnvWrapper(record_path=record_dir)
+        try:
+            _evolve(
+                env,
+                max_generations,
+                max_frames,
+                n_candidates,
+                stagnation_limit,
+                action_repeat,
+                generations,
+                model_free,
+                record_dir,
+                scratch,
+            )
+        finally:
+            env.close()
+
+
+def _evolve(
+    env,
+    max_generations,
+    max_frames,
+    n_candidates,
+    stagnation_limit,
+    action_repeat,
+    generations,
+    model_free,
+    record_dir,
+    scratch,
+):
     history = EvolutionHistory()
-    mutator = MutatorClient()
+    mutator = None if model_free else MutatorClient()
     population = PopulationArchive()
-
-    try:
-        from emulator.sonic_env import SonicEnvWrapper
-        os.makedirs("artifacts/videos/tmp", exist_ok=True)
-        env = SonicEnvWrapper(record_path="artifacts/videos/tmp")
-    except ImportError:
-        print("Warning: retro emulator backend not available. Running in dry-run mode.")
-        env = None
-
     champion_path = os.path.join("policies", "champion_policy.py")
     working_path = os.path.join("policies", "working_policy.py")
 
     if not os.path.exists(champion_path):
+        if model_free:
+            raise FileNotFoundError("Model-free search needs policies/champion_policy.py")
         print("Creating initial seed policy.")
         mutator.write_seed_policy(champion_path)
 
@@ -745,10 +889,11 @@ def run_evaluation_loop(
     baseline_context = evaluate_working_baseline(
         env, working_path, mutator, max_frames, action_repeat=action_repeat, snapshot_sink=baseline_ring
     )
+    comparable = best_promotion(history.history, max_frames=max_frames) or {}
     working_fitness = resolve_working_fitness_floor(
         baseline_context["working_fitness"],
-        all_time_champion_fitness,
-        resume_state["champion_max_frames"],
+        float(comparable.get("fitness", -1.0)),
+        comparable.get("max_frames"),
         max_frames,
     )
     working_frontier = {
@@ -758,6 +903,7 @@ def run_evaluation_loop(
         "window": persist_frontier_window(baseline_ring, baseline_context["last_failure_reason"]),
         "frontier": baseline_context.get("components", {}).get("frontier"),
     }
+    working_components = baseline_context["components"]
     seed_population_baseline(population, working_path, baseline_context)
 
     diagnosis_cache = {}
@@ -766,7 +912,7 @@ def run_evaluation_loop(
         print(f"\n--- Generation {gen} ---")
 
         mutation_frontier = working_frontier
-        if stagnation_counter >= stagnation_limit:
+        if not model_free and stagnation_counter >= stagnation_limit:
             print(
                 f"Stagnation detected ({stagnation_counter} gens without improvement). "
                 "Keeping the working champion and requesting a distinct strategy."
@@ -787,19 +933,6 @@ def run_evaluation_loop(
         with open(working_path, "r", encoding="utf-8") as f:
             working_code = f.read()
 
-        best_candidate_code = None
-        best_candidate_fitness = -1.0
-        best_candidate_reason = ""
-        best_candidate_screenshot = None
-        best_candidate_reasoning = ""
-        best_candidate_trace = []
-        best_candidate_components = {}
-        best_candidate_idx = -1
-        best_candidate_path = None
-        best_candidate_promotable = False
-        best_candidate_ring = None
-        attempted_frontier_markers = set()
-
         # Diagnose the frontier once per generation (cached while unchanged):
         # the vision model replays the failure and experiments with inputs.
         diagnosis = maybe_diagnose_frontier(
@@ -813,270 +946,132 @@ def run_evaluation_loop(
         evidence_screenshot = diagnosis.get("evidence_screenshot") if diagnosis else None
         verified_experiments = diagnosis.get("verified_experiments") if diagnosis else None
 
-        # Generate candidates
-        recent_history = history.get_recent_history(3)
-        pool_codes = load_pool_codes()
-        candidates_code = generate_candidates(
-            mutator,
-            working_code,
-            mutation_frontier["failure_reason"],
-            evidence_screenshot or mutation_frontier["screenshot"],
-            recent_history,
-            mutation_frontier["trace"],
-            n_candidates,
-            pool_codes,
-            parent_selector=population.select_parent_codes,
-            diagnosis_report=diagnosis_report,
-            verified_experiments=verified_experiments,
-            frontier=mutation_frontier.get("frontier"),
-        )
+        if model_free:
+            proposals = local_candidates(
+                working_code, working_frontier, verified_experiments, history.history, max_frames, n_candidates
+            )
+            if not proposals:
+                print("No untried local moves at this frontier. Stopping local search.")
+                break
+        else:
+            proposals = generate_candidates(
+                mutator,
+                working_code,
+                mutation_frontier["failure_reason"],
+                evidence_screenshot or mutation_frontier["screenshot"],
+                history.get_recent_history(3),
+                mutation_frontier["trace"],
+                n_candidates,
+                load_pool_codes(),
+                parent_selector=population.select_parent_codes,
+                diagnosis_report=diagnosis_report,
+                verified_experiments=verified_experiments,
+                frontier=mutation_frontier.get("frontier"),
+            )
 
-        # Evaluate candidates
-        for c, (new_code, reasoning) in enumerate(candidates_code):
-            print(f"\nEvaluating Candidate {c+1}...")
-            candidate_path = os.path.join("policies", f"candidate_{c}.py")
-            clear_candidate_recording("artifacts/videos/tmp", c)
-            prepared = prepare_candidate_policy(
-                candidate_path,
-                new_code,
-                reasoning,
+        with tempfile.TemporaryDirectory(dir=scratch) as generation_dir:
+            best, promoted, rows = evaluate_generation(
+                env,
                 mutator,
                 population,
-            )
-            new_code = prepared["code"]
-            reasoning = prepared["reasoning"]
-            policy = prepared["policy"]
-            load_error = prepared["load_error"]
-            if load_error is not None:
-                print(f"Failed to load policy after one repair attempt: {load_error}")
-
-            candidate_ring = FailureSnapshotRing()
-            if env is None:
-                fitness = 0.0
-                failure_reason = "Mock failure."
-                screenshot_path = "artifacts/failures/mock_screenshot.png"
-                trace = []
-                components = {}
-            elif policy is None:
-                fitness, frames_alive, max_x, failure_reason, screenshot_path, trace, components = build_policy_load_failure(load_error)
-            else:
-                fitness, frames_alive, max_x, failure_reason, screenshot_path, trace, components = evaluate_policy(
-                    env,
-                    policy,
-                    mutator,
-                    max_frames,
-                    action_repeat=action_repeat,
-                    snapshot_sink=candidate_ring,
-                )
-                print(f"Candidate {c+1} Fitness: {fitness:.2f} (Max X: {max_x}, Frames: {frames_alive})")
-
-                # Flush the bk2 video buffer to disk (stable-retro only flushes on reset)
-                try:
-                    env.reset()
-                except Exception:
-                    pass
-
-                bk2_files = glob.glob("artifacts/videos/tmp/*.bk2")
-                if bk2_files:
-                    latest_bk2 = max(bk2_files, key=os.path.getmtime)
-                    candidate_bk2_path = f"artifacts/videos/tmp/candidate_{c}.bk2"
-                    if os.path.exists(candidate_bk2_path) and candidate_bk2_path != latest_bk2:
-                        os.remove(candidate_bk2_path)
-                    if candidate_bk2_path != latest_bk2:
-                        os.rename(latest_bk2, candidate_bk2_path)
-
-            # The candidate's OWN marker is the one it introduced over the code
-            # it was built from -- a type-priority search over the whole file
-            # recorded a stale promoted marker instead, silently breaking the
-            # retry dedupe (agency review, confirmed by both skeptics).
-            marker = new_guard_marker(working_code, new_code)
-            if reasoning in (
-                "Deterministic frontier guard",
-                "Diagnosed guard (verified input)",
-                "LLM structured guard",
-            ) and marker is not None:
-                components = dict(components)
-                components["frontier_guard_marker"] = marker
-                attempted_frontier_markers.add(marker)
-
-            record_candidate_evaluation(
-                population,
-                new_code,
-                fitness,
-                components,
-                failure_reason,
-                trace,
-                reasoning,
-            )
-
-            promotable = candidate_is_promotable(env, policy, components)
-            if candidate_beats_current_best(
-                fitness,
-                promotable,
-                best_candidate_fitness,
-                best_candidate_promotable,
-            ):
-                best_candidate_fitness = fitness
-                best_candidate_code = new_code
-                best_candidate_reason = failure_reason
-                best_candidate_screenshot = preserve_frontier_screenshot(
-                    screenshot_path,
-                    f"artifacts/failures/generation_{gen}_best.png",
-                )
-                best_candidate_reasoning = reasoning
-                best_candidate_trace = trace
-                best_candidate_components = components
-                best_candidate_idx = c
-                best_candidate_path = candidate_path
-                best_candidate_promotable = promotable
-                best_candidate_ring = candidate_ring
-
-        if attempted_frontier_markers:
-            best_candidate_components = dict(best_candidate_components)
-            best_candidate_components["frontier_guard_markers"] = sorted(
-                attempted_frontier_markers
-            )
-
-        # Promote or Stagnate
-        best_bk2 = f"artifacts/videos/tmp/candidate_{best_candidate_idx}.bk2"
-        latest_mp4 = "artifacts/videos/latest.mp4"
-
-        latest_video_rendered = False
-        if os.path.exists(best_bk2):
-            print("Rendering video for generation's best candidate...")
-            try:
-                latest_video_rendered = render_candidate_video(best_bk2, latest_mp4)
-                if not latest_video_rendered:
-                    print("Failed to render video: renderer exited without a video.")
-            except Exception as e:
-                print(f"Failed to render video: {e}")
-
-        # Retest a would-be winner before promoting it: eval variance means a
-        # single lucky run must not become the champion. Require the gain to
-        # reproduce and record the conservative (min) fitness.
-        if (
-            env is not None
-            and best_candidate_promotable
-            and best_candidate_fitness > working_fitness
-            and best_candidate_path
-            and os.path.exists(best_candidate_path)
-        ):
-            retest_result = retest_candidate_evaluation(
-                env, mutator, best_candidate_path, max_frames, action_repeat
-            )
-            outcome = resolve_retest_outcome(
-                best_candidate_fitness,
-                best_candidate_reason,
-                best_candidate_trace,
-                best_candidate_components,
-                best_candidate_screenshot,
-                best_candidate_ring,
-                retest_result,
+                working_code,
+                proposals,
                 working_fitness,
-                screenshot_destination=f"artifacts/failures/generation_{gen}_best.png",
+                max_frames,
+                action_repeat,
+                record_dir,
+                generation_dir,
             )
-            if retest_result is not None:
-                retest_fitness = retest_result[0]
-                confirmed = outcome["confirmed"]
-                print(
-                    f"Retest of best candidate: {best_candidate_fitness:.2f} -> "
-                    f"{retest_fitness:.2f} (bar {working_fitness:.2f}); "
-                    f"{'confirmed' if confirmed else 'NOT reproduced -- variance, not promoting'}"
+            if best is None:
+                # Model failures can return the working code in every slot.
+                # Record a non-promoting no-op without another emulator run.
+                best = Candidate(
+                    0,
+                    working_path,
+                    working_code,
+                    "No new policy generated",
+                    working_fitness,
+                    working_frontier["failure_reason"],
+                    working_frontier["trace"],
+                    working_components,
+                    working_frontier["screenshot"],
+                    None,
                 )
-            else:
-                # An unconfirmable gain must not become the champion: silently
-                # falling back to single-eval promotion re-opened the exact
-                # fluke-promotion hole the retest exists to close (agency
-                # review). The candidate is regenerated next generation anyway.
-                print(
-                    "Retest could not run; withholding promotion of "
-                    f"{best_candidate_fitness:.2f} (unconfirmed against bar {working_fitness:.2f})."
-                )
-            best_candidate_fitness = outcome["fitness"]
-            best_candidate_reason = outcome["reason"]
-            best_candidate_trace = outcome["trace"]
-            best_candidate_components = outcome["components"]
-            best_candidate_screenshot = outcome["screenshot"]
-            best_candidate_ring = outcome["ring"]
-            best_candidate_promotable = outcome["promotable"]
+            best.screenshot = preserve_frontier_screenshot(
+                best.screenshot, f"artifacts/failures/generation_{gen}_best.png"
+            )
+            rendered = False
+            latest_mp4 = "artifacts/videos/latest.mp4"
+            if best.recording:
+                try:
+                    os.makedirs("artifacts/videos", exist_ok=True)
+                    rendered = render_candidate_video(best.recording, latest_mp4)
+                except OSError as exc:
+                    print(f"Could not render video: {exc}")
 
-        promoted = best_candidate_promotable and best_candidate_fitness > working_fitness
-        # Only a promoted run may replace the persisted diagnosis window: a
-        # losing candidate's failure is not the frontier the next mutations
-        # will be asked to fix.
-        candidate_window = (
-            persist_frontier_window(best_candidate_ring, best_candidate_reason) if promoted else None
+        selection = dict(
+            threshold=working_fitness,
+            candidates=rows,
+            selected=best.slot or None,
+            video=rendered,
+            mode="local" if model_free else "hybrid",
         )
-        working_frontier = select_working_frontier_context(
-            working_frontier,
-            {
-                "failure_reason": best_candidate_reason,
-                "trace": best_candidate_trace,
-                "screenshot": preserve_frontier_screenshot(best_candidate_screenshot)
-                if promoted
-                else best_candidate_screenshot,
-                "window": candidate_window,
-                "frontier": best_candidate_components.get("frontier"),
-            },
-            promoted=promoted,
-        )
-
         if promoted:
-            print(f"Working policy improved from {working_fitness:.2f} -> {best_candidate_fitness:.2f}")
-            working_fitness = best_candidate_fitness
+            print(f"Candidate {best.slot} improved fitness from {working_fitness:.2f} -> {best.fitness:.2f}")
+            atomic_write_text(working_path, best.code)
+            working_fitness = best.fitness
+            working_components = best.components
+            working_frontier = {
+                "failure_reason": best.reason,
+                "trace": best.trace,
+                "screenshot": preserve_frontier_screenshot(best.screenshot),
+                "window": persist_frontier_window(best.ring, best.reason),
+                "frontier": best.components.get("frontier"),
+            }
             stagnation_counter = 0
-
-            # Update working file
-            atomic_write_text(working_path, best_candidate_code)
-
-            # Update the FunSearch genetic population pool
-            update_pool(best_candidate_code, best_candidate_fitness)
-
-            if best_candidate_fitness > all_time_champion_fitness:
-                print(f"NEW ALL-TIME CHAMPION! {all_time_champion_fitness:.2f} -> {best_candidate_fitness:.2f}")
-                all_time_champion_fitness = best_candidate_fitness
-
-                # Extract and save skills (Voyager Skill Library feature)
-                print("Extracting new skills from this champion policy...")
-                try:
-                    mutator.extract_and_save_skills(best_candidate_code)
-                except Exception as e:
-                    print(f"Failed to extract skills: {e}")
-
-                # Convert video for new champion
-                champion_mp4 = "artifacts/videos/champion.mp4"
-                if latest_video_rendered:
+            update_pool(best.code, best.fitness)
+            if best.fitness > all_time_champion_fitness:
+                print(f"NEW ALL-TIME CHAMPION! {all_time_champion_fitness:.2f} -> {best.fitness:.2f}")
+                all_time_champion_fitness = best.fitness
+                atomic_write_text(champion_path, best.code)
+                if rendered:
                     try:
-                        if os.path.exists(champion_mp4):
-                            os.remove(champion_mp4)
-                        shutil.copy(latest_mp4, champion_mp4)
-                    except Exception as e:
-                        print(f"Failed to copy champion video: {e}")
-
-                # Update all-time champion file
-                atomic_write_text(champion_path, best_candidate_code)
-
-            # Archive the winning candidate
-            history.log_generation(gen, choose_generation_archive_path(best_candidate_path, working_path), best_candidate_fitness, best_candidate_reason, best_candidate_screenshot, best_candidate_reasoning, stagnation_counter, best_candidate_components, max_frames=max_frames)
+                        shutil.copy(latest_mp4, "artifacts/videos/champion.mp4")
+                    except OSError as exc:
+                        selection["champion_video"] = False
+                        print(f"Failed to copy champion video: {exc}")
+                if mutator is not None:
+                    try:
+                        mutator.extract_and_save_skills(best.code)
+                    except Exception as exc:
+                        print(f"Failed to extract skills: {exc}")
         else:
-            print(f"No candidate beat the working policy ({working_fitness:.2f}). Stagnation counter: {stagnation_counter + 1}")
             stagnation_counter += 1
-
-            # "lost a life" is the death-behind-frontier classification; its
-            # reason text carries the authoritative frontier coordinates the
-            # lesson extractor needs (agency review: the trigger missed it).
-            if any(
-                token in best_candidate_reason.lower()
-                for token in ("fatal", "stuck", "timeout", "lost a life")
+            print(f"No confirmed gain over {working_fitness:.2f}. Stagnation: {stagnation_counter}")
+            if (
+                best.slot
+                and mutator is not None
+                and any(token in best.reason.lower() for token in ("fatal", "stuck", "timeout", "lost a life"))
             ):
-                print("Extracting a lesson learned from this failure...")
                 try:
-                    mutator.extract_lesson(best_candidate_reason, best_candidate_trace)
-                except Exception as e:
-                    print(f"Failed to extract lesson: {e}")
+                    mutator.extract_lesson(best.reason, best.trace)
+                except Exception as exc:
+                    print(f"Failed to extract lesson: {exc}")
 
-            # We log the generation even if it failed so the dashboard updates
-            history.log_generation(gen, choose_generation_archive_path(best_candidate_path, working_path), best_candidate_fitness, best_candidate_reason, best_candidate_screenshot, best_candidate_reasoning, stagnation_counter, best_candidate_components, max_frames=max_frames)
+        selection["working_components"] = working_components
+        history.log_generation(
+            gen,
+            best.path,
+            best.fitness,
+            best.reason,
+            best.screenshot,
+            best.reasoning,
+            stagnation_counter,
+            best.components,
+            max_frames=max_frames,
+            promoted=promoted,
+            selection=selection,
+        )
 
 
 def main(argv=None):
@@ -1084,13 +1079,22 @@ def main(argv=None):
     parser.add_argument("--generations", type=int, help="Number of additional generations to run.")
     parser.add_argument("--frames", type=int, default=12000, help="Maximum emulator frames per candidate.")
     parser.add_argument("--candidates", type=int, default=2, help="Candidates evaluated per generation.")
+    parser.add_argument("--model-free", action="store_true", help="Search local recovery moves without model calls.")
+    parser.add_argument("--no-video", action="store_true", help="Skip movie recording and rendering.")
     args = parser.parse_args(argv)
-
-    run_evaluation_loop(
-        generations=args.generations,
-        max_frames=args.frames,
-        n_candidates=max(1, args.candidates),
-    )
+    if args.frames < 1 or args.candidates < 1 or (args.generations is not None and args.generations < 1):
+        parser.error("frames, candidates and generations must be positive")
+    options = {}
+    if args.model_free:
+        options["model_free"] = True
+    if args.no_video:
+        options["video"] = False
+    try:
+        run_evaluation_loop(
+            generations=args.generations, max_frames=args.frames, n_candidates=args.candidates, **options
+        )
+    except ImportError as exc:
+        parser.error(f"Missing training dependency ({exc}). Install the retro backend and import your ROM.")
     return 0
 
 

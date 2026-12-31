@@ -13,9 +13,11 @@ from core.dashboard_data import (
     chart_series,
     diagnosis_freshness,
     frontier_summary,
+    has_video,
     is_new_champion,
     learned_moves,
     run_liveness,
+    selection_rows,
     stagnation_status,
     video_caption,
 )
@@ -52,9 +54,10 @@ def resolve_artifact(path):
 def load_data():
     if os.path.exists(HISTORY_PATH):
         try:
-            with open(HISTORY_PATH, "r") as f:
-                return json.load(f)
-        except (OSError, json.JSONDecodeError):
+            with open(HISTORY_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                return [e for e in data if isinstance(e, dict)] if isinstance(data, list) else []
+        except (OSError, ValueError):
             return []
     return []
 
@@ -64,7 +67,7 @@ def load_json(path):
         with open(path, "r", encoding="utf-8") as f:
             payload = json.load(f)
         return payload if isinstance(payload, dict) else None
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return None
 
 
@@ -100,7 +103,8 @@ def show_video(path, waiting_message, caption=None):
 history_data = load_data()
 latest = history_data[-1] if history_data else None
 best = champion_entry(history_data)
-comps = (latest or {}).get("components", {})
+selection = (latest or {}).get("selection") or {}
+comps = selection.get("working_components", (latest or {}).get("components", {}))
 frontier = frontier_summary(comps)
 
 # --- Liveness header: is the run even alive? -------------------------------
@@ -131,11 +135,11 @@ if latest is not None and is_new_champion(history_data):
 # --- Glance row: the run state in one line of tiles -------------------------
 if latest is not None:
     tiles = st.columns(6)
-    tiles[0].metric("Champion 🏆", f"{(best or {}).get('fitness', 0):,.0f}")
+    tiles[0].metric("Champion 🏆", f"{float(best['fitness']):,.0f}" if best else "Pending")
     tiles[1].metric(
         "Latest Attempt 🧪",
         f"{latest.get('fitness', 0):,.0f}",
-        delta=f"{latest.get('fitness', 0) - (best or {}).get('fitness', 0):,.0f} vs champion",
+        delta=f"{latest.get('fitness', 0) - float(best['fitness']):,.0f} vs champion" if best else None,
     )
     if frontier:
         tiles[2].metric("Frontier 📍", f"x={frontier['x']:,}", delta=frontier["label"], delta_color="off")
@@ -172,21 +176,28 @@ with col1:
         st.line_chart(df)
         st.caption(chart_caption(history_data))
 
+        decisions = selection_rows(latest)
+        if decisions:
+            st.subheader("Candidate results")
+            chosen = selection.get("selected")
+            outcome = f"Promoted candidate {chosen}" if latest.get("promoted") else "Kept working policy"
+            st.caption(
+                f"{outcome} · Both scores must exceed {selection['threshold']:,.2f} "
+                f"· {selection['mode'].capitalize()} search"
+            )
+            st.table(decisions)
+
         vc1, vc2 = st.columns(2)
-        with vc1:
-            st.subheader("🏆 Champion Run")
-            show_video(
-                CHAMPION_VIDEO_PATH,
-                "No champion video rendered yet. Waiting for a successful run...",
-                caption=video_caption("Champion", best),
-            )
-        with vc2:
-            st.subheader("🧪 Latest Attempt")
-            show_video(
-                LATEST_VIDEO_PATH,
-                "No latest video rendered yet.",
-                caption=video_caption("Latest attempt", latest),
-            )
+        for column, label, entry, path, champion in (
+            (vc1, "Champion run", best, CHAMPION_VIDEO_PATH, True),
+            (vc2, "Latest attempt", latest, LATEST_VIDEO_PATH, False),
+        ):
+            with column:
+                st.subheader(label)
+                if entry and has_video(entry, champion):
+                    show_video(path, "No recording available.", caption=video_caption(label, entry))
+                else:
+                    st.caption("No recording for this run.")
 
         # Routine per-generation status is INFORMATION, not an error: the old
         # always-red box trained users to ignore red (agency review).
@@ -231,7 +242,7 @@ with col2:
     # Load code strings
     champ_code = ""
     if os.path.exists(CHAMPION_PATH):
-        with open(CHAMPION_PATH, "r") as f:
+        with open(CHAMPION_PATH, "r", encoding="utf-8") as f:
             champ_code = f.read()
 
     latest_code = ""
@@ -239,7 +250,7 @@ with col2:
     if history_data:
         archive_path = resolve_artifact(history_data[-1].get("archive_path", "")) or ""
         if os.path.exists(archive_path):
-            with open(archive_path, "r") as f:
+            with open(archive_path, "r", encoding="utf-8") as f:
                 latest_code = f.read()
 
     moves = learned_moves(champ_code)

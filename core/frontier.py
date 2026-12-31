@@ -44,37 +44,18 @@ def build_frontier_guard_candidate(working_code, trace, sample_count=3, x_radius
     last_action = str(samples[-1].get("action", ""))
     recovery_action = "RIGHT,B" if "DOWN" in last_action or "B" not in last_action else "RIGHT"
 
-    try:
-        tree = ast.parse(working_code)
-        function = next(
-            node for node in tree.body
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "get_action"
-        )
-        first_body_line = function.body[0].lineno - 1
-    except (SyntaxError, StopIteration, IndexError):
-        return None
-
-    lines = working_code.splitlines(keepends=True)
-    indent = lines[first_body_line][:len(lines[first_body_line]) - len(lines[first_body_line].lstrip())]
     lower = frontier_x - x_radius
     upper = frontier_x + x_radius
-    guard = [
-        f"{indent}{marker}\n",
-        f"{indent}if (\n",
-        f"{indent}    state.get(\"zone\") == {zone!r}\n",
-        f"{indent}    and state.get(\"act\") == {act!r}\n",
-        f"{indent}    and {lower} <= state.get(\"x_pos\", 0) <= {upper}\n",
-        f"{indent}    and abs(state.get(\"x_velocity\", 0)) < 0.5\n",
-        f"{indent}):\n",
-        f"{indent}    return \"{recovery_action}\"\n",
-        "\n",
-    ]
-    candidate = "".join(lines[:first_body_line] + guard + lines[first_body_line:])
-    try:
-        validate_policy_source(candidate)
-    except Exception:
-        return None
-    return candidate
+    return _insert_guard_lines(working_code, [
+        marker,
+        "if (",
+        f'    state.get("zone") == {zone!r}',
+        f'    and state.get("act") == {act!r}',
+        f'    and {lower} <= state.get("x_pos", 0) <= {upper}',
+        '    and abs(state.get("x_velocity", 0)) < 0.5',
+        "):",
+        f'    return "{recovery_action}"',
+    ])
 
 
 def frontier_guard_marker(code):
@@ -82,7 +63,7 @@ def frontier_guard_marker(code):
     return match.group(0) if match else None
 
 
-_ALL_MARKERS = re.compile(r"# (?:FRONTIER|DIAGNOSIS|LLM)_GUARD zone=\S+ act=\S+ x=-?\d+")
+_ALL_MARKERS = re.compile(r"# (?:FRONTIER|DIAGNOSIS|LLM|SEARCH)_GUARD zone=\S+ act=\S+ x=-?\d+")
 
 
 def guard_markers(code):
@@ -120,6 +101,10 @@ def _insert_guard_lines(working_code, guard_body_lines):
 
     lines = working_code.splitlines(keepends=True)
     indent = lines[first_body_line][:len(lines[first_body_line]) - len(lines[first_body_line].lstrip())]
+    # AST line numbers skip comments. Insert before the first marker so
+    # replacing an older guard cannot strip a different, newer guard.
+    while first_body_line and _ALL_MARKERS.fullmatch(lines[first_body_line - 1].strip()):
+        first_body_line -= 1
     guard = [f"{indent}{line}\n" for line in guard_body_lines] + ["\n"]
     candidate = "".join(lines[:first_body_line] + guard + lines[first_body_line:])
     try:
@@ -165,6 +150,7 @@ def build_diagnosis_guard_candidate(working_code, experiment, x_radius=25):
             stripped = _strip_guard_block(
                 working_code,
                 f"# DIAGNOSIS_GUARD zone={existing_zone} act={existing_act} x={existing_x}",
+                x_radius=x_radius,
             )
             if stripped is None:
                 return None  # guard was hand-mangled by a mutation; stay safe
@@ -329,19 +315,19 @@ def build_diagnosis_guard_candidate(working_code, experiment, x_radius=25):
         body = [
             f"global {counter}",
             f"if {counter!r} not in globals():",
-            f"    {counter} = -1",
+            f"    {counter} = 0",
             "if (",
             f"    state.get(\"zone\") == {zone!r}",
             f"    and state.get(\"act\") == {act!r}",
             f"    and {counter} < {total_frames}",
-            f"    and ({counter} >= 0 or {lower} <= state.get(\"x_pos\", 0) <= {start_x + x_radius})",
+            f"    and ({counter} > 0 or {lower} <= state.get(\"x_pos\", 0) <= {start_x + x_radius})",
             "):",
             f"    {counter} = {counter} + 1",
         ]
         threshold = 0
         for seg_frames, seg_actions, _ in cleaned[:-1]:
             threshold += seg_frames
-            body.append(f"    if {counter} < {threshold}:")
+            body.append(f"    if {counter} <= {threshold}:")
             body.append(f"        return \"{seg_actions}\"")
         body.append(f"    return \"{cleaned[-1][1]}\"")
         guard_lines = [marker] + body
@@ -360,7 +346,7 @@ def _valid_actions(actions):
     return ",".join(valid_tokens) if valid_tokens else None
 
 
-def _strip_guard_block(code, marker_text, max_block_lines=40):
+def _strip_guard_block(code, marker_text, max_block_lines=40, x_radius=25):
     """Remove one generated guard block: its marker line through the blank
     line every insertion appends. Returns None when the block no longer has
     that shape (e.g. a mutation rewrote it), so callers can stay conservative.
@@ -372,13 +358,34 @@ def _strip_guard_block(code, marker_text, max_block_lines=40):
     )
     if start is None:
         return None
-    for offset in range(1, max_block_lines + 1):
-        end = start + offset
-        if end >= len(lines):
+    # Old policies stacked marker comments in insertion order, above the
+    # bodies in reverse order. Walk past newer bodies and check the target
+    # before removing anything. Keep all unrelated markers and bodies.
+    body = start + 1
+    while body < len(lines) and _ALL_MARKERS.fullmatch(lines[body].strip()):
+        body += 1
+    newer = body - start - 1
+    for _ in range(newer + 1):
+        end = body
+        while end < len(lines) and lines[end].strip():
+            if end - body >= max_block_lines or _ALL_MARKERS.fullmatch(lines[end].strip()):
+                return None
+            end += 1
+        if end >= len(lines) or end == body:
             return None
-        if lines[end].strip() == "":
-            return "".join(lines[:start] + lines[end + 1:])
-    return None
+        block_start = body
+        block = "".join(lines[body:end])
+        body = end + 1
+
+    zone, act, x = re.search(r"zone=(-?\d+) act=(-?\d+) x=(-?\d+)", marker_text).groups()
+    if not (f'state.get("zone") == {zone}' in block and f'state.get("act") == {act}' in block):
+        return None
+    if not (f"_DIAG_REPLAY_{zone}_{act}_{x}" in block or
+            f'{int(x) - x_radius} <= state.get("x_pos", 0) < ' in block):
+        return None
+    del lines[block_start:end + 1]
+    del lines[start]
+    return "".join(lines)
 
 
 def diagnosis_guard_marker(code):
@@ -425,6 +432,10 @@ def build_llm_guard_candidate(working_code, proposal, x_radius=25):
     whether it helps. Marked distinctly from a VERIFIED diagnosis guard so the
     two never supersede each other.
     """
+    return _build_action_guard(working_code, proposal, x_radius, "LLM")
+
+
+def _build_action_guard(working_code, proposal, x_radius, kind):
     if not isinstance(proposal, dict):
         return None
     try:
@@ -442,9 +453,9 @@ def build_llm_guard_candidate(working_code, proposal, x_radius=25):
         hold_frames = 0
     hold_frames = max(0, min(hold_frames, 300))
 
-    marker = f"# LLM_GUARD zone={zone} act={act} x={x}"
+    marker = f"# {kind}_GUARD zone={zone} act={act} x={x}"
     for existing_zone, existing_act, existing_x in re.findall(
-        r"# LLM_GUARD zone=(\S+) act=(\S+) x=(-?\d+)",
+        rf"# {kind}_GUARD zone=(\S+) act=(\S+) x=(-?\d+)",
         working_code,
     ):
         if (
@@ -460,17 +471,17 @@ def build_llm_guard_candidate(working_code, proposal, x_radius=25):
         # Hold the proposed action for hold_frames once Sonic first reaches the
         # band, mirroring the verified frame-replay guard (the deterministic
         # emulator makes the replay faithful).
-        counter = "_LLM_REPLAY_" + f"{zone}_{act}_{x}".replace("-", "n")
+        counter = f"_{kind}_REPLAY_" + f"{zone}_{act}_{x}".replace("-", "n")
         body = [
             marker,
             f"global {counter}",
             f"if {counter!r} not in globals():",
-            f"    {counter} = -1",
+            f"    {counter} = 0",
             "if (",
             f'    state.get("zone") == {zone!r}',
             f'    and state.get("act") == {act!r}',
             f"    and {counter} < {hold_frames}",
-            f'    and ({counter} >= 0 or {lower} <= state.get("x_pos", 0) <= {upper})',
+            f'    and ({counter} > 0 or {lower} <= state.get("x_pos", 0) <= {upper})',
             "):",
             f"    {counter} = {counter} + 1",
             f'    return "{actions}"',
@@ -505,3 +516,38 @@ def recently_attempted_frontier_guard(marker, recent_history):
         if recorded_marker == marker:
             return True
     return False
+
+
+def recovery_candidates(working_code, trace, verified_experiments):
+    """Yield measured escapes first, then the stationary recovery."""
+    for experiment in sorted(
+        verified_experiments or [],
+        key=lambda e: (experiment_position_gateable(e), e.get("max_x", 0)),
+        reverse=True,
+    ):
+        guard = build_diagnosis_guard_candidate(working_code, experiment)
+        if guard:
+            yield guard, "Diagnosed guard (verified input)"
+    guard = build_frontier_guard_candidate(working_code, trace)
+    if guard:
+        yield guard, "Deterministic frontier guard"
+
+
+def search_candidates(working_code, frontier):
+    """Explore launch positions and hold durations without any model calls.
+
+    Target the peak x recorded by the evaluator, even after a respawn.
+    Each proposal runs from the start and must pass the normal retest.
+    """
+    if not frontier:
+        return
+    for lead in (48, 96, 16, 160, 240, 320):
+        x = frontier["x"] - lead
+        if x < 0:
+            continue
+        for actions, frames in (("RIGHT,B", 45), ("RIGHT,DOWN", 60), ("RIGHT,B", 12),
+                                ("RIGHT", 90), ("RIGHT,UP,B", 30)):
+            proposal = dict(frontier, x=x, action=actions, hold_frames=frames)
+            guard = _build_action_guard(working_code, proposal, 6, "SEARCH")
+            if guard:
+                yield guard, f"Local search at x={x}, hold {actions} for {frames} frames"

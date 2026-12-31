@@ -4,7 +4,10 @@ param (
     # Path to a Sonic the Hedgehog (Genesis) ROM used to seed the retro
     # backend's data directory when no ROM has been imported yet. Override via
     # parameter or the SONIC_ROM_SOURCE environment variable.
-    [string]$RomSource = $env:SONIC_ROM_SOURCE
+    [string]$RomSource = $env:SONIC_ROM_SOURCE,
+    [switch]$ModelFree,
+    [switch]$NoVideo,
+    [int]$Candidates = 2
 )
 
 Write-Host "Starting Sonic LLM Mutator Pipeline Simulation..." -ForegroundColor Cyan
@@ -63,7 +66,10 @@ if (-Not (Test-Path $romPath)) {
 
 # 3. Run Pipeline
 Write-Host "Executing Mutator Loop ($Generations generations, $Frames frames/gen)..." -ForegroundColor Cyan
-python -u main.py --generations $Generations --frames $Frames
+$options = @("--candidates", $Candidates)
+if ($ModelFree) { $options += "--model-free" }
+if ($NoVideo) { $options += "--no-video" }
+python -u main.py --generations $Generations --frames $Frames @options
 $pipelineExitCode = $LASTEXITCODE
 if ($pipelineExitCode -ne 0) {
     Write-Host "Mutator pipeline failed with exit code $pipelineExitCode." -ForegroundColor Red

@@ -4,3 +4,7 @@
 streamlit>=1.20,<2.0
 streamlit-autorefresh>=1.0
 pandas>=1.3,<3.0
+
+# Keep the dashboard compatible with the NumPy 1.x test and Windows stacks.
+# PyArrow 26.0.1 installs alongside NumPy 1.26 but fails on import.
+pyarrow<24
