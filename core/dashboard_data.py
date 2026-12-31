@@ -66,6 +66,25 @@ def selection_rows(entry):
     return rows
 
 
+def sweep_caption(selection):
+    """Summarize the emulator experiments behind this generation."""
+    stats = (selection or {}).get("sweep")
+    if not stats:
+        return None
+    label = "Cached replays" if stats.get("cached") else "Emulator replays"
+    verified = stats.get("verified", 0)
+    result = (
+        f"{label} at x={stats.get('frontier_x', '?')} · "
+        f"{stats.get('standard', 0)} standard · {stats.get('refinements', 0)} timing variations · "
+        f"{verified} verified {'escape' if verified == 1 else 'escapes'}"
+    )
+    if stats.get("errors"):
+        result += f" · {stats['errors']} replay errors"
+    elif not stats.get("complete"):
+        result += " · incomplete"
+    return result
+
+
 def has_video(entry, champion=False):
     """Older histories do not track recording status."""
     selection = (entry or {}).get("selection") or {}

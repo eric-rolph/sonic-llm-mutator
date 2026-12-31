@@ -124,6 +124,14 @@ streamlit run dashboard.py
 
 ![The dashboard: videos of the champion and the latest attempt, a fitness graph over 240 generations and the change in the generated code](docs/dashboard.png)
 
+### How recovery search works
+
+When the policy gets stuck or loses a life, the emulator saves moments from the approach. The search replays up to 16 standard moves from each of four saved positions. If these moves fall short, it tries up to 12 timing variations across the two most promising jumps. It moves the button press 1, 3 or 8 frames earlier or later. An input must get past the previous limit and survive another 90 frames before it qualifies for a full run.
+
+The dashboard shows the standard attempts, timing variations, verified escapes and replay errors for each new generation. Cached results are labeled. In model-assisted runs, if a replay succeeds but the resulting policy still fails to improve after three more generations at that obstacle, the vision model can investigate alternatives. This may make a paid request. Model-free runs never take that step.
+
+Each experiment runs inside the emulator worker. On the 16 standard inputs with screenshots disabled, the test fixture required 16 worker requests, down from 10,023. Both runs produced identical escape records. This measures communication overhead only. Run the regression check without a ROM using `python -m unittest tests.test_replay_search`.
+
 ### How a candidate wins
 
 A candidate has to beat the working policy twice. The loop retests candidates in descending order of first score and ranks them by the lower of their two scores. It skips a retest once the first score cannot beat the confirmed leader. For example, with a threshold of 80, a policy scoring 110 then 85 loses to one scoring 100 then 95. A third policy scoring 90 needs no retest.

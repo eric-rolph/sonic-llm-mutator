@@ -12,7 +12,7 @@ guard compiler consumes them unchanged; the vision model is reserved for spots
 where the battery fails.
 """
 
-from core.diagnosis import DiagnosisSession
+from core.diagnosis import SEQUENCE_MAX_FRAMES, DiagnosisSession
 
 # Canonical single holds: (actions, hold_frames).
 SINGLE_HOLDS = (
@@ -91,78 +91,121 @@ def sweep_offsets(window, max_offsets=4):
     return offsets
 
 
+# Try two promising launches, at most six nearby timings each. Keeping
+# the rollout horizon bounded matters even when no model calls are involved.
+TIMING_DELTAS = (-8, 8, -3, 3, -1, 1)
+
+
+def timing_variations(trials):
+    """Shift the last run-up before B. Preserve the input and all later holds."""
+    # A long run-up can reach the wall and then stall before B is
+    # pressed. Prefer a jump that actually moved, even if that wall
+    # would have given a slightly higher peak to a motionless jump.
+    ranked = sorted(trials, key=lambda trial: trial[0], reverse=True)
+    for delta in TIMING_DELTAS:
+        for _, offset, segments, jump in ranked[:2]:
+            run = segments[jump - 1]
+            if run["frames"] + delta <= 0 or sum(s["frames"] for s in segments) + delta > SEQUENCE_MAX_FRAMES:
+                continue
+            adjusted = list(segments)
+            adjusted[jump - 1] = dict(run, frames=run["frames"] + delta)
+            yield offset, adjusted
+
+
 def sweep_frontier_escapes(
     window,
     session_factory=None,
     max_offsets=4,
     stop_after=2,
     verbose=True,
+    stats=None,
 ):
-    """Run the escape battery; return (verified_experiments, summary_text).
+    """Run standard escapes, then refine the strongest measured jump timings.
 
-    Never raises: a sweep failure just means the vision diagnosis runs as
-    before. Experiments verify against the window's recorded frontier_x inside
-    the session, so every returned experiment is a measured escape.
+    Returns (verified_experiments, summary). Optional stats describe the work
+    actually performed, including incomplete sweeps and failed replays.
     """
     build = session_factory or DiagnosisSession
     session = None
-    attempted = 0
+    trials = []
+    if stats is None:
+        stats = {}
+    stats.clear()
+    stats.update(standard=0, refinements=0, errors=0, verified=0, complete=False)
     try:
         try:
             session = build(window, capture_screenshots=False)
         except TypeError:
-            session = build(window)  # factory without the screenshot flag
+            session = build(window)
         offsets = sweep_offsets(window, max_offsets=max_offsets)
         if not offsets:
             return [], "Escape sweep skipped: no usable savestates in the window."
-
-        try:
-            frontier_x = int(window.get("failure", {}).get("frontier_x", 0))
-        except (TypeError, ValueError):
-            frontier_x = 0
+        failure = window.get("failure", {})
+        frontier_x = int(failure.get("frontier_x", failure.get("x_pos", 0)))
+        stats["frontier_x"] = frontier_x
 
         def satisfied():
-            """Stop early only for a ROBUST escape (or a full quota of them).
-
-            Stopping on the first zero-margin verifies starved better escapes
-            behind marginal ones; a marginal verify is kept but the sweep
-            keeps scanning for one that clears the frontier with real margin.
-            """
             verified = session.verified_experiments
-            if any(e.get("max_x", 0) - frontier_x >= ROBUST_ESCAPE_MARGIN for e in verified):
-                return True
-            return len(verified) >= max(stop_after, 4)
+            return len(verified) >= max(stop_after, 4) or any(
+                e.get("max_x", 0) - frontier_x >= ROBUST_ESCAPE_MARGIN for e in verified
+            )
+
+        def record(result, kind):
+            stats[kind] += 1
+            if not result.get("ok"):
+                stats["errors"] += 1
+                return False
+            if result.get("comparable") and "max_x" in result:
+                peak = result["max_x"]
+                stats["peak_x"] = max(stats.get("peak_x", peak), peak)
+            return True
 
         for offset in offsets:
+            # A broken state or backend should not trigger a process restart
+            # for every action. Move to the next snapshot on the first error.
             for actions, hold in SINGLE_HOLDS:
-                session.try_actions(offset, actions, hold)
-                attempted += 1
-                if satisfied():
+                result = session.try_actions(offset, actions, hold)
+                if not record(result, "standard") or satisfied():
                     break
-            if not satisfied():
+            else:
                 for segments in SEQUENCES:
-                    session.try_action_sequence(offset, list(segments))
-                    attempted += 1
-                    if satisfied():
+                    result = session.try_action_sequence(offset, list(segments))
+                    if not record(result, "standard") or satisfied():
                         break
+                    if not result.get("comparable") or "max_x" not in result:
+                        continue
+                    jump = next((i for i, seg in enumerate(segments) if "B" in seg["actions"].split(",")), None)
+                    if jump and segments[jump - 1]["actions"] == "RIGHT":
+                        rank = (bool(result.get("jump_gain")), result["max_x"], result["survived"])
+                        trials.append((rank, offset, segments, jump))
             if satisfied():
                 break
-        experiments = sorted(
-            session.verified_experiments, key=lambda e: e.get("max_x", 0), reverse=True
+
+        if not satisfied():
+            for offset, adjusted in timing_variations(trials):
+                result = session.try_action_sequence(offset, adjusted)
+                if not record(result, "refinements") or satisfied():
+                    break
+
+        experiments = sorted(session.verified_experiments, key=lambda e: e.get("max_x", 0), reverse=True)
+        stats["verified"] = len(experiments)
+        stats["complete"] = not stats["errors"]
+        summary = (
+            f"Mechanical escape sweep: {stats['standard']} standard attempts and "
+            f"{stats['refinements']} timing variations at x={frontier_x}. "
         )
+        if stats["errors"]:
+            summary += f"{stats['errors']} replay error(s). "
         if experiments:
             best = experiments[0]
-            summary = (
-                f"Mechanical escape sweep: {attempted} canonical inputs replayed at the frontier; "
-                f"{len(experiments)} VERIFIED escape(s) found. Best: '{best.get('actions')}' "
-                f"from x={best.get('start_x')} reached x={best.get('max_x')} "
-                f"(beats frontier). Compiled directly into a guard candidate."
+            summary += (
+                f"{len(experiments)} VERIFIED escape(s) found. Best from x={best.get('start_x')} "
+                f"reached x={best.get('max_x')}."
             )
+        elif stats["complete"]:
+            summary += "Of the inputs tested, none beat it safely."
         else:
-            summary = (
-                f"Mechanical escape sweep: {attempted} canonical inputs replayed at the frontier; "
-                "none beat it. This obstacle needs a non-standard approach."
-            )
+            summary += "Incomplete sweep. No escape verified."
         if verbose:
             print(summary)
         return experiments, summary

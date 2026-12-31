@@ -19,6 +19,7 @@ from core.dashboard_data import (
     run_liveness,
     selection_rows,
     stagnation_status,
+    sweep_caption,
     video_caption,
 )
 from core.evaluator import FITNESS_FORMULA
@@ -185,6 +186,9 @@ with col1:
                 f"{outcome} · Both scores must exceed {selection['threshold']:,.2f} "
                 f"· {selection['mode'].capitalize()} search"
             )
+            replays = sweep_caption(selection)
+            if replays:
+                st.caption(replays)
             st.table(decisions)
 
         vc1, vc2 = st.columns(2)

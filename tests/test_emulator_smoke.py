@@ -121,7 +121,7 @@ class EmulatorSmokeTests(unittest.TestCase):
         # savestate captured by the training env, and run experiments on it.
         import tempfile
 
-        from core.diagnosis import ProcessDiagnosisEnv
+        from core.diagnosis import VERIFY_SETTLE_FRAMES, ProcessDiagnosisEnv
         from emulator.sonic_env import SonicEnvWrapper
 
         training_env = SonicEnvWrapper(game="Airstriker-Genesis", state="Level1", record_path=None)
@@ -142,6 +142,21 @@ class EmulatorSmokeTests(unittest.TestCase):
 
                 obs, reward, done, info = diagnosis_env.step(action_string_to_array("B"))
                 self.assertIsNone(obs)  # frame stripped at the process boundary
+
+                # Compare a whole worker-side experiment to ordinary
+                # stepping on the real backend, starting from the same save.
+                segments = [{"actions": "RIGHT", "frames": 10}, {"actions": "B", "frames": 5}]
+                replay = diagnosis_env.replay(saved, segments)
+
+                for segment in segments:
+                    for _ in range(segment["frames"]):
+                        training_env.step(action_string_to_array(segment["actions"]))
+                for _ in range(VERIFY_SETTLE_FRAMES):
+                    training_env.step(action_string_to_array("B"))
+                self.assertEqual(replay["settle_frames"], VERIFY_SETTLE_FRAMES)
+                reference = training_env.get_state()
+                for key, value in replay["end"].items():
+                    self.assertEqual(value, reference[key], key)
 
                 with tempfile.TemporaryDirectory() as tmp:
                     shot = os.path.join(tmp, "diag.png")

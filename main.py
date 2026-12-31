@@ -177,6 +177,7 @@ def maybe_diagnose_frontier(
     report_path=DIAGNOSIS_REPORT_PATH,
     stagnation_counter=0,
     window_loader=None,
+    sweep_stats=None,
 ):
     """Run agentic diagnosis on the frontier; reuse while it is unchanged.
 
@@ -196,10 +197,19 @@ def maybe_diagnose_frontier(
     if window is None:
         return None
 
-    key = window_key(window)
-    if cache.get("key") == key:
-        if mutator is None:
-            return cache.get("result")  # repeating an identical local sweep yields no new moves
+    sweep_enabled = os.environ.get("SONIC_ESCAPE_SWEEP", "1") != "0"
+    key = (window_key(window), sweep_enabled)
+    if sweep_stats is None:
+        sweep_stats = {}
+    else:
+        sweep_stats.clear()
+    if cache.get("key") != key:
+        cache.clear()
+    else:
+        if cache.get("sweep"):
+            sweep_stats.update(cache["sweep"], cached=True)
+        if mutator is None and sweep_stats.get("complete"):
+            return cache.get("result")
         # Staleness is OUR OWN monotonic serve-count. The loop's
         # stagnation_counter cycles (it resets on promotion and at the
         # stagnation-escape threshold), so deltas against it can go negative
@@ -212,7 +222,7 @@ def maybe_diagnose_frontier(
             return cache.get("result")
         print(
             f"Frontier unchanged after {cache['served']} more generations; "
-            "re-running the sweep + agentic diagnosis with a fresh experiment budget."
+            "refreshing diagnosis with a fresh experiment budget."
         )
 
     # Mechanical escape sweep first: dozens of canonical inputs replayed at the
@@ -220,8 +230,19 @@ def maybe_diagnose_frontier(
     # session (minutes of model time, ~6 experiments) is reserved for obstacles
     # the standard battery cannot beat.
     sweep_note = ""
-    if os.environ.get("SONIC_ESCAPE_SWEEP", "1") != "0":
-        experiments, summary = sweep_frontier_escapes(window, session_factory=session_factory)
+    if sweep_enabled:
+        if sweep_stats.get("complete"):
+            # The same trials cannot produce new evidence. If a verified
+            # sequence never promoted, ask for a different strategy.
+            summary = cache["sweep_summary"]
+            experiments = []
+            if sweep_stats.get("verified"):
+                summary += " These escapes have not improved the full run."
+        else:
+            sweep_stats.clear()
+            experiments, summary = sweep_frontier_escapes(window, session_factory=session_factory, stats=sweep_stats)
+            cache["sweep"] = dict(sweep_stats)
+            cache["sweep_summary"] = summary
         if experiments:
             result = {
                 "report": summary,
@@ -233,16 +254,15 @@ def maybe_diagnose_frontier(
             cache["result"] = result
             cache["served"] = 0
             return result
-        # Generated from the battery constants so it can never drift from what
-        # actually ran, and phrased to inform rather than steer: variations of
-        # standard moves (different timings, offsets, waits) remain fair game.
-        sweep_note = (
-            "\nNote: a mechanical sweep already replayed these exact inputs at this "
-            f"frontier and NONE beat it -- {battery_description()}. "
-            "Untried variations (different timings, start offsets, waiting for "
-            "hazard cycles) and genuinely different approaches are both worth "
-            "your experiments; do not repeat the exact inputs above."
-        )
+        if sweep_stats.get("complete"):
+            # An early hit can end the sweep before the battery is exhausted.
+            battery = "" if sweep_stats.get("verified") else f"The standard inputs were {battery_description()}. "
+            sweep_note = (
+                f"\n{summary} {battery}"
+                "Try new timings, offsets, waits or a different approach."
+            )
+        else:
+            sweep_note = f"\n{summary} Treat untested inputs as unknown."
 
     if mutator is None:
         # Local search can use the emulator sweep, never the vision tier.
@@ -418,12 +438,20 @@ def generate_candidates(
     first_llm_slot = 0
 
     if n_candidates > 0:
+        # A marker denotes a location. Two different launch timings at
+        # that location must still compete. Old logs only provide markers.
+        legacy = [entry for entry in recent_history or [] if not entry.get("selection")]
+        attempted = attempted_policy_ids(recent_history)
         for guard, label in recovery_candidates(working_code, last_trace, verified_experiments):
-            if not recently_attempted_frontier_guard(new_guard_marker(working_code, guard), recent_history):
-                print(f"Adding deterministic candidate: {label}.")
-                candidates_code[0] = (guard, label)
-                first_llm_slot = 1
-                break
+            if guard == working_code or policy_id(guard) in attempted:
+                continue
+            marker = new_guard_marker(working_code, guard)
+            if marker and recently_attempted_frontier_guard(marker, legacy):
+                continue
+            print(f"Adding deterministic candidate: {label}.")
+            candidates_code[0] = (guard, label)
+            first_llm_slot = 1
+            break
 
     # max_workers=1 serialises requests so we never hammer a local LLM that
     # cannot service concurrent completions.
@@ -686,15 +714,19 @@ def policy_id(code):
     return hashlib.sha256(code.encode("utf-8")).hexdigest()[:16]  # same ID as PopulationArchive
 
 
+def attempted_policy_ids(history):
+    return {
+        row["policy_id"]
+        for entry in history or []
+        for row in (entry.get("selection") or {}).get("candidates", [])
+        if isinstance(row, dict) and row.get("policy_id")
+        and row.get("decision") not in ("Retest unavailable", "Retest error")
+    }
+
+
 def local_candidates(working_code, frontier, experiments, history, max_frames, count):
     """Continue a finite local search across restarts at this frame budget."""
-    seen = {
-        row.get("policy_id")
-        for entry in history
-        if entry.get("max_frames") == max_frames
-        for row in (entry.get("selection") or {}).get("candidates", [])
-        if isinstance(row, dict) and row.get("decision") not in ("Retest unavailable", "Retest error")
-    }
+    seen = attempted_policy_ids(entry for entry in history if entry.get("max_frames") == max_frames)
     seen.add(policy_id(working_code))
     proposals = itertools.chain(
         recovery_candidates(working_code, frontier["trace"], experiments),
@@ -924,12 +956,14 @@ def _evolve(
 
         # Diagnose the frontier once per generation (cached while unchanged):
         # the vision model replays the failure and experiments with inputs.
+        sweep_stats = {}
         diagnosis = maybe_diagnose_frontier(
             mutator,
             mutation_frontier,
             diagnosis_cache,
             emulator_available=env is not None,
             stagnation_counter=stagnation_counter,
+            sweep_stats=sweep_stats,
         )
         diagnosis_report = diagnosis.get("report") if diagnosis else None
         evidence_screenshot = diagnosis.get("evidence_screenshot") if diagnosis else None
@@ -1047,6 +1081,8 @@ def _evolve(
                 except Exception as exc:
                     print(f"Failed to extract lesson: {exc}")
 
+        if sweep_stats:
+            selection["sweep"] = sweep_stats
         selection["working_components"] = working_components
         history.log_generation(
             gen,
