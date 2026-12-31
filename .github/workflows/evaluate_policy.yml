@@ -4,6 +4,7 @@ on:
   push:
     branches: [ master ]
     paths:
+      - 'benchmark_gameplay.py'
       - 'benchmark_policies.py'
       - 'core/**'
       - 'dashboard.py'
@@ -20,6 +21,7 @@ on:
   pull_request:
     branches: [ master ]
     paths:
+      - 'benchmark_gameplay.py'
       - 'benchmark_policies.py'
       - 'core/**'
       - 'dashboard.py'
@@ -84,7 +86,7 @@ jobs:
 
     - name: Compile sources
       run: |
-        python -m compileall main.py core emulator llm benchmark_policies.py local_ci.py dashboard.py render_video.py efficiency_report.py
+        python -m compileall main.py core emulator llm benchmark_gameplay.py benchmark_policies.py local_ci.py dashboard.py render_video.py efficiency_report.py
 
   # Real-emulator rollout against the homebrew Airstriker ROM that stable-retro
   # bundles legally. Catches backend API drift the stubbed unit suite cannot.

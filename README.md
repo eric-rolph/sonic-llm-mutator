@@ -66,6 +66,16 @@ The container reaches a model server on your own machine at `http://host.docker.
    python -m retro.import /path/to/your/roms
    ```
 
+### Measure gameplay across all 17 starts
+
+Run the champion with one controller decision per frame. Each episode gets up to 12,000 frames with the normal stall cutoff. No model server is needed.
+
+```bash
+python benchmark_gameplay.py --output gameplay.json
+```
+
+Use `--states GreenHillZone.Act1` for one continuous run or `--policy path/to/policy.py` to test another player. The report records actual act changes, the frame of each lost life and the furthest x position and peak ring count in the starting act. See the [before and after results](docs/gameplay.md) for the tested ROM revision and route limitations.
+
 ### Search without a model
 
 After installing the emulator and importing your ROM, try a short search with the included policy. This writes to the same working policy, champion, population and history as normal training. Use a separate checkout if you want an independent experiment.

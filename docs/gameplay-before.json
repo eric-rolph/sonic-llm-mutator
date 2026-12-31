@@ -1,0 +1,331 @@
+[
+  {
+    "start": "GreenHillZone.Act1",
+    "backend": "legacy",
+    "frame_limit": 12000,
+    "frames": 5528,
+    "fitness": 55746.24,
+    "first_peak": 9767,
+    "peak_rings": 35,
+    "clears": [
+      {
+        "zone": 0,
+        "act": 0,
+        "frame": 3278,
+        "peak_x": 9767
+      }
+    ],
+    "deaths": [
+      5099
+    ],
+    "frontier": {
+      "zone": 0,
+      "act": 1,
+      "x": 4929
+    },
+    "distance": 14696.0,
+    "reason": "Sonic lost a life at the frontier (zone 0 act 1, x=4929) and respawned behind it (run ended at x=323)."
+  },
+  {
+    "start": "GreenHillZone.Act2",
+    "backend": "legacy",
+    "frame_limit": 12000,
+    "frames": 653,
+    "fitness": 25406.0,
+    "first_peak": 203,
+    "peak_rings": 0,
+    "clears": [],
+    "deaths": [],
+    "frontier": {
+      "zone": 0,
+      "act": 1,
+      "x": 203
+    },
+    "distance": 203.0,
+    "reason": "Sonic got stuck: stopped making forward progress for 8 seconds. (zone 0 act 1)"
+  },
+  {
+    "start": "GreenHillZone.Act3",
+    "backend": "legacy",
+    "frame_limit": 12000,
+    "frames": 653,
+    "fitness": 25538.0,
+    "first_peak": 269,
+    "peak_rings": 0,
+    "clears": [],
+    "deaths": [],
+    "frontier": {
+      "zone": 0,
+      "act": 2,
+      "x": 269
+    },
+    "distance": 269.0,
+    "reason": "Sonic got stuck: stopped making forward progress for 8 seconds. (zone 0 act 2)"
+  },
+  {
+    "start": "MarbleZone.Act1",
+    "backend": "legacy",
+    "frame_limit": 12000,
+    "frames": 733,
+    "fitness": 26706.0,
+    "first_peak": 853,
+    "peak_rings": 4,
+    "clears": [],
+    "deaths": [],
+    "frontier": {
+      "zone": 2,
+      "act": 0,
+      "x": 853
+    },
+    "distance": 853.0,
+    "reason": "Sonic got stuck: stopped making forward progress for 8 seconds. (zone 2 act 0)"
+  },
+  {
+    "start": "MarbleZone.Act2",
+    "backend": "legacy",
+    "frame_limit": 12000,
+    "frames": 819,
+    "fitness": 26642.0,
+    "first_peak": 821,
+    "peak_rings": 2,
+    "clears": [],
+    "deaths": [
+      461
+    ],
+    "frontier": {
+      "zone": 2,
+      "act": 1,
+      "x": 821
+    },
+    "distance": 821.0,
+    "reason": "Sonic lost a life at the frontier (zone 2 act 1, x=821) and respawned behind it (run ended at x=116)."
+  },
+  {
+    "start": "MarbleZone.Act3",
+    "backend": "legacy",
+    "frame_limit": 12000,
+    "frames": 760,
+    "fitness": 26936.0,
+    "first_peak": 968,
+    "peak_rings": 0,
+    "clears": [],
+    "deaths": [
+      420
+    ],
+    "frontier": {
+      "zone": 2,
+      "act": 2,
+      "x": 968
+    },
+    "distance": 968.0,
+    "reason": "Sonic lost a life at the frontier (zone 2 act 2, x=968) and respawned behind it (run ended at x=92)."
+  },
+  {
+    "start": "SpringYardZone.Act1",
+    "backend": "legacy",
+    "frame_limit": 12000,
+    "frames": 653,
+    "fitness": 25476.0,
+    "first_peak": 238,
+    "peak_rings": 0,
+    "clears": [],
+    "deaths": [
+      251
+    ],
+    "frontier": {
+      "zone": 4,
+      "act": 0,
+      "x": 238
+    },
+    "distance": 238.0,
+    "reason": "Sonic got stuck: stopped making forward progress for 8 seconds. (zone 4 act 0)"
+  },
+  {
+    "start": "SpringYardZone.Act2",
+    "backend": "legacy",
+    "frame_limit": 12000,
+    "frames": 1344,
+    "fitness": 28275.03,
+    "first_peak": 1637,
+    "peak_rings": 11,
+    "clears": [],
+    "deaths": [],
+    "frontier": {
+      "zone": 4,
+      "act": 1,
+      "x": 1637
+    },
+    "distance": 1637.0,
+    "reason": "Sonic got stuck: stopped making forward progress for 8 seconds. (zone 4 act 1)"
+  },
+  {
+    "start": "SpringYardZone.Act3",
+    "backend": "legacy",
+    "frame_limit": 12000,
+    "frames": 1037,
+    "fitness": 29074.22,
+    "first_peak": 2037,
+    "peak_rings": 0,
+    "clears": [],
+    "deaths": [],
+    "frontier": {
+      "zone": 4,
+      "act": 2,
+      "x": 2037
+    },
+    "distance": 2037.0,
+    "reason": "Sonic got stuck: stopped making forward progress for 8 seconds. (zone 4 act 2)"
+  },
+  {
+    "start": "LabyrinthZone.Act1",
+    "backend": "legacy",
+    "frame_limit": 12000,
+    "frames": 1503,
+    "fitness": 27795.1,
+    "first_peak": 1397,
+    "peak_rings": 3,
+    "clears": [],
+    "deaths": [],
+    "frontier": {
+      "zone": 1,
+      "act": 0,
+      "x": 1397
+    },
+    "distance": 1397.0,
+    "reason": "Sonic got stuck: stopped making forward progress for 8 seconds. (zone 1 act 0)"
+  },
+  {
+    "start": "LabyrinthZone.Act2",
+    "backend": "legacy",
+    "frame_limit": 12000,
+    "frames": 668,
+    "fitness": 26396.1,
+    "first_peak": 698,
+    "peak_rings": 0,
+    "clears": [],
+    "deaths": [
+      335
+    ],
+    "frontier": {
+      "zone": 1,
+      "act": 1,
+      "x": 698
+    },
+    "distance": 698.0,
+    "reason": "Sonic lost a life at the frontier (zone 1 act 1, x=698) and respawned behind it (run ended at x=149)."
+  },
+  {
+    "start": "LabyrinthZone.Act3",
+    "backend": "legacy",
+    "frame_limit": 12000,
+    "frames": 653,
+    "fitness": 25948.8,
+    "first_peak": 474,
+    "peak_rings": 0,
+    "clears": [],
+    "deaths": [
+      284
+    ],
+    "frontier": {
+      "zone": 1,
+      "act": 2,
+      "x": 474
+    },
+    "distance": 474.0,
+    "reason": "Sonic got stuck: stopped making forward progress for 8 seconds. (zone 1 act 2)"
+  },
+  {
+    "start": "StarLightZone.Act1",
+    "backend": "legacy",
+    "frame_limit": 12000,
+    "frames": 653,
+    "fitness": 26004.0,
+    "first_peak": 501,
+    "peak_rings": 2,
+    "clears": [],
+    "deaths": [],
+    "frontier": {
+      "zone": 3,
+      "act": 0,
+      "x": 501
+    },
+    "distance": 501.0,
+    "reason": "Sonic got stuck: stopped making forward progress for 8 seconds. (zone 3 act 0)"
+  },
+  {
+    "start": "StarLightZone.Act2",
+    "backend": "legacy",
+    "frame_limit": 12000,
+    "frames": 2025,
+    "fitness": 33315.83,
+    "first_peak": 3701,
+    "peak_rings": 14,
+    "clears": [],
+    "deaths": [
+      1739
+    ],
+    "frontier": {
+      "zone": 3,
+      "act": 1,
+      "x": 3701
+    },
+    "distance": 3701.0,
+    "reason": "Sonic lost a life at the frontier (zone 3 act 1, x=3701) and respawned behind it (run ended at x=66)."
+  },
+  {
+    "start": "StarLightZone.Act3",
+    "backend": "legacy",
+    "frame_limit": 12000,
+    "frames": 653,
+    "fitness": 25846.0,
+    "first_peak": 423,
+    "peak_rings": 0,
+    "clears": [],
+    "deaths": [
+      288
+    ],
+    "frontier": {
+      "zone": 3,
+      "act": 2,
+      "x": 423
+    },
+    "distance": 423.0,
+    "reason": "Sonic got stuck: stopped making forward progress for 8 seconds. (zone 3 act 2)"
+  },
+  {
+    "start": "ScrapBrainZone.Act1",
+    "backend": "legacy",
+    "frame_limit": 12000,
+    "frames": 875,
+    "fitness": 27219.0,
+    "first_peak": 1109,
+    "peak_rings": 6,
+    "clears": [],
+    "deaths": [],
+    "frontier": {
+      "zone": 5,
+      "act": 0,
+      "x": 1109
+    },
+    "distance": 1109.0,
+    "reason": "Sonic got stuck: stopped making forward progress for 8 seconds. (zone 5 act 0)"
+  },
+  {
+    "start": "ScrapBrainZone.Act2",
+    "backend": "legacy",
+    "frame_limit": 12000,
+    "frames": 942,
+    "fitness": 27282.0,
+    "first_peak": 1141,
+    "peak_rings": 3,
+    "clears": [],
+    "deaths": [],
+    "frontier": {
+      "zone": 5,
+      "act": 1,
+      "x": 1141
+    },
+    "distance": 1141.0,
+    "reason": "Sonic got stuck: stopped making forward progress for 8 seconds. (zone 5 act 1)"
+  }
+]
