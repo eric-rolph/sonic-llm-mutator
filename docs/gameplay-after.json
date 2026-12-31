@@ -40,8 +40,8 @@
     "start": "GreenHillZone.Act2",
     "backend": "legacy",
     "frame_limit": 12000,
-    "frames": 7237,
-    "fitness": 94572.45,
+    "frames": 10774,
+    "fitness": 123354.09,
     "first_peak": 8231,
     "peak_rings": 34,
     "clears": [
@@ -50,16 +50,22 @@
         "act": 1,
         "frame": 2798,
         "peak_x": 8231
+      },
+      {
+        "zone": 0,
+        "act": 2,
+        "frame": 8706,
+        "peak_x": 11304
       }
     ],
     "deaths": [],
     "frontier": {
-      "zone": 0,
-      "act": 2,
-      "x": 10888
+      "zone": 2,
+      "act": 0,
+      "x": 4085
     },
-    "distance": 19119.0,
-    "reason": "Sonic got stuck: stopped making forward progress for 8 seconds. (zone 0 act 2)"
+    "distance": 23620.0,
+    "reason": "Sonic got stuck: stopped making forward progress for 8 seconds. (zone 2 act 0)"
   },
   {
     "start": "GreenHillZone.Act3",

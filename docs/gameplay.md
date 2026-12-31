@@ -2,17 +2,17 @@
 
 Starting in Green Hill Act 1, the new champion reached Marble Zone at frame 11,379 with no lives lost. The old champion lost a life in Green Hill Act 2. The first transition improved from 3,278 to 2,996 frames.
 
-Across the suite, total act transitions increased by 600%. The starting-act peak x increased on 16 starts and tied on the other. The biggest gains were in Green Hill Acts 2 and 3, Spring Yard Act 1 and Star Light Act 1. The run from each of those starts reached over 11 times its old peak x.
+Across the suite, total act transitions increased by 700%. The starting-act peak x increased on 16 starts and tied on the other. The biggest gains were in Green Hill Acts 2 and 3, Spring Yard Act 1 and Star Light Act 1. The run from each of those starts reached over 11 times its old peak x.
 
 The test runs each of the 17 installed Sonic starts independently. A clear requires a change to the next act in game order. A run can clear several acts, and the same act can be cleared again from a different start. The results describe these specific starting states, which were also used to find the routes.
 
 | Outcome | Previous champion | New champion |
 |---|---:|---:|
-| Act transitions across 17 runs | 1 | 7 |
+| Act transitions across 17 runs | 1 | 8 |
 | Starts that reached the next act | 1 | 5 |
 | Lives lost | 8 | 0 |
 | Sum of peak x in the starting acts | 26,237 | 87,362 |
-| Sum of peak x across all acts played | 31,166 | 129,113 |
+| Sum of peak x across all acts played | 31,166 | 133,614 |
 | Sum of peak ring counts in the starting acts | 80 | 299 |
 
 ## Results by start
@@ -22,7 +22,7 @@ Peak x is the highest horizontal coordinate reached in the starting act. It incl
 | Starting act | Old peak x | New peak x | Old transition frames | New transition frames | Old lives lost | New lives lost |
 |---|---:|---:|---:|---:|---:|---:|
 | GreenHillZone.Act1 | 9,767 | 9,767 | 3278 | 2996, 6080, 11379 | 1 | 0 |
-| GreenHillZone.Act2 | 203 | 8,231 | - | 2798 | 0 | 0 |
+| GreenHillZone.Act2 | 203 | 8,231 | - | 2798, 8706 | 0 | 0 |
 | GreenHillZone.Act3 | 269 | 11,304 | - | 5115 | 0 | 0 |
 | MarbleZone.Act1 | 853 | 4,085 | - | - | 0 | 0 |
 | MarbleZone.Act2 | 821 | 1,653 | - | - | 1 | 0 |
