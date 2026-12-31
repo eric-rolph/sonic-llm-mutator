@@ -37,6 +37,25 @@ class GameplayLogTests(unittest.TestCase):
         self.assertEqual(log.clears, [dict(zone=4, act=2, frame=3, peak_x=11000)])
         self.assertEqual(log.first_peak, 11000)
 
+    def test_marble_clear_requires_all_three_ordered_transitions(self):
+        log = GameplayLog("MarbleZone.Act1")
+        observe(log, 1, 2, 0, 48)
+        observe(log, 2, 2, 0, 6439)
+        observe(log, 3, 2, 2, 6439)  # A skipped act is not a clear.
+        observe(log, 4, 2, 1, 6439)
+        observe(log, 5, 2, 1, 48)
+        observe(log, 6, 2, 2, 6439)
+        observe(log, 7, 2, 2, 6656)
+        self.assertEqual(len(log.clears), 2)
+        observe(log, 8, 4, 0, 6656)
+        observe(log, 9, 4, 0, 48)
+        self.assertEqual(
+            [(c["zone"], c["act"], c["frame"]) for c in log.clears],
+            [(2, 0, 4), (2, 1, 6), (2, 2, 8)],
+        )
+        self.assertEqual(log.first_peak, 6439)
+        self.assertFalse(log.deaths)
+
     def test_unexpected_start_fails_loudly(self):
         with self.assertRaisesRegex(ValueError, "Unexpected starting act"):
             observe(GameplayLog("GreenHillZone.Act1"), 1, 0, 1, 10)
