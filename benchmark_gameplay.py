@@ -48,13 +48,19 @@ class GameplayLog:
                 self.first_rings = max(self.first_rings, int(state["rings"]))
 
 
-def run(path, start, frames, backend):
+def run(path, start, frames, backend, *, allow_backtracking=True):
     policy = load_policy(path)
     log = GameplayLog(start)
     env = SonicEnvWrapper(state=start, backend=backend)
     try:
         score, elapsed, _, reason, _, _, comp = evaluate_policy(
-            env, policy, None, max_frames=frames, verbose=False, snapshot_sink=log
+            env,
+            policy,
+            None,
+            max_frames=frames,
+            verbose=False,
+            snapshot_sink=log,
+            allow_backtracking=allow_backtracking,
         )
     finally:
         env.close()
@@ -64,6 +70,7 @@ def run(path, start, frames, backend):
         start=start,
         backend=env.backend,
         frame_limit=frames,
+        stall_mode="marble-exploration" if allow_backtracking else "x-only",
         frames=elapsed,
         fitness=round(score, 2),
         first_peak=log.first_peak,
@@ -81,6 +88,7 @@ def main():
     parser.add_argument("--policy", default="policies/champion_policy.py")
     parser.add_argument("--frames", type=int, default=12000)
     parser.add_argument("--backend", default="auto")
+    parser.add_argument("--x-only", action="store_true", help="Reproduce the original horizontal stall detector.")
     parser.add_argument("--states", nargs="+", choices=STARTS, default=STARTS)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
@@ -90,7 +98,7 @@ def main():
         parser.error("each start may only be measured once")
     rows = []
     for start in args.states:
-        row = run(args.policy, start, args.frames, args.backend)
+        row = run(args.policy, start, args.frames, args.backend, allow_backtracking=not args.x_only)
         rows.append(row)
         print(start, row["first_peak"], row["clears"], row["deaths"], row["frontier"], row["frames"], flush=True)
     args.output.write_text(json.dumps(rows, indent=2) + "\n", encoding="utf-8")

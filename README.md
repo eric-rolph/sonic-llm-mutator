@@ -74,7 +74,13 @@ Run the champion with one controller decision per frame. Each episode gets up to
 python benchmark_gameplay.py --output gameplay.json
 ```
 
-Use `--states GreenHillZone.Act1` for one continuous run or `--policy path/to/policy.py` to test another player. The report records actual act changes, the frame of each lost life and the furthest x position and peak ring count in the starting act. See the [before and after results](docs/gameplay.md) for the tested ROM revision and route limitations.
+The champion cleared all three Marble Zone acts in one run on the tested REV01 game. To replay that route with the legacy backend, allow enough time for the boss fight and capsule release.
+
+```bash
+python benchmark_gameplay.py --backend legacy --states MarbleZone.Act1 --frames 26170 --output marble.json
+```
+
+Use `--policy path/to/policy.py` to test another player. The default stall detector allows backtracking into new areas of Marble Zone. Use `--x-only` to reproduce the earlier horizontal cutoff. See the [Marble Zone benchmark](docs/marble.md) for the comparison, ROM revision and route limitations, and the [Green Hill benchmark](docs/gameplay.md) for the earlier results.
 
 ### Search without a model
 

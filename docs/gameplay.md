@@ -1,4 +1,4 @@
-# Champion gameplay benchmark
+# Green Hill gameplay benchmark (PR #24)
 
 Starting in Green Hill Act 1, the new champion reached Marble Zone at frame 11,379 with no lives lost. The old champion lost a life in Green Hill Act 2. The first transition improved from 3,278 to 2,996 frames.
 
@@ -53,9 +53,10 @@ Use the same installed game and backend for both commands. On a POSIX shell with
 
 ```sh
 mkdir -p artifacts
+git show d5d5a41d2a83a5f12a9dae640c3df341462ef033:policies/champion_policy.py > artifacts/green-hill.py
 git show 0b1ae802f2fadb8ff259cd1b485a9132e38dc6f0:policies/champion_policy.py > artifacts/before.py
-python benchmark_gameplay.py --backend legacy --policy artifacts/before.py --output before.json
-python benchmark_gameplay.py --backend legacy --output after.json
+python benchmark_gameplay.py --backend legacy --x-only --policy artifacts/before.py --output before.json
+python benchmark_gameplay.py --backend legacy --x-only --policy artifacts/green-hill.py --output after.json
 ```
 
 Both policies used the same evaluator, one input per frame, a 12,000-frame limit, the existing 500-frame stall threshold and no model calls. Each run starts fresh. The benchmark counts ordered transitions from observed zone and act IDs, ignoring the empty reset state. Training fitness can credit the initial appearance of a later act on the legacy backend, so it is excluded from the comparison.

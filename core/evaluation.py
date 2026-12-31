@@ -63,7 +63,9 @@ def poll_vision_label(mutator, screenshot_path, location_key):
     return label
 
 
-def evaluate_policy(env, policy, mutator, max_frames=5000, verbose=True, action_repeat=1, snapshot_sink=None):
+def evaluate_policy(
+    env, policy, mutator, max_frames=5000, verbose=True, action_repeat=1, snapshot_sink=None, *, allow_backtracking=True
+):
     obs = env.reset()
     frames_alive = 0
     max_x = 0
@@ -82,6 +84,11 @@ def evaluate_policy(env, policy, mutator, max_frames=5000, verbose=True, action_
     prev_zone_act = None
     settle_frames_left = 0
     settle_origin_x = 0
+    # Marble Zone routes double back through underground galleries. Visiting
+    # a new part of a gallery can keep an episode alive, but never adds to
+    # its distance or clear count. The original x-only rule is reproducible.
+    visited = set()
+    frontier_y = 0
     runtime_error = None
     deaths = 0
     last_lives = None
@@ -142,13 +149,14 @@ def evaluate_policy(env, policy, mutator, max_frames=5000, verbose=True, action_
     def update_authoritative_progress(authoritative_state, frames_advanced):
         nonlocal completion_x, cumulative_distance, levels_cleared
         nonlocal max_x, prev_zone_act, settle_frames_left, settle_origin_x
-        nonlocal stuck_counter
+        nonlocal stuck_counter, frontier_y
 
         zone_act = (authoritative_state.get("zone"), authoritative_state.get("act"))
         transitioned = False
         if prev_zone_act is None or (not valid_zone_act(prev_zone_act) and valid_zone_act(zone_act)):
             prev_zone_act = zone_act
         elif is_forward_transition(prev_zone_act, zone_act):
+            visited.clear()
             settle_origin_x = max_x
             cumulative_distance += max_x
             levels_cleared += 1
@@ -176,6 +184,18 @@ def evaluate_policy(env, policy, mutator, max_frames=5000, verbose=True, action_
                 max_x = current_x
             return zone_act
 
+        new_ground = False
+        if allow_backtracking and zone_act[0] == 2:
+            y = authoritative_state.get("y_pos", 0)
+            if current_x > max_x or settle_frames_left:
+                frontier_y = y
+            if current_x > 0 and y > 0:
+                cell = (current_x // 64, y // 64)
+                # Ignore short run-ups, jumps in place and repeated loops.
+                if cell not in visited:
+                    visited.add(cell)
+                    new_ground = max_x - current_x >= 128 or abs(y - frontier_y) >= 128
+
         if settle_frames_left > 0:
             settle_frames_left = max(0, settle_frames_left - frames_advanced)
             if current_x < settle_origin_x and current_x > max_x:
@@ -184,7 +204,7 @@ def evaluate_policy(env, policy, mutator, max_frames=5000, verbose=True, action_
         elif current_x > max_x:
             max_x = current_x
             stuck_counter = 0
-        elif authoritative_state.get("level_end_bonus"):
+        elif new_ground or authoritative_state.get("level_end_bonus"):
             stuck_counter = 0
         else:
             stuck_counter += frames_advanced

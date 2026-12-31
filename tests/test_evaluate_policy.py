@@ -88,6 +88,30 @@ class EvaluatePolicyTests(unittest.TestCase):
         self.assertGreater(frames, 500)
         self.assertIn("stopped making forward progress", reason)
 
+    def test_marble_passage_can_double_back_without_earning_extra_distance(self):
+        states = [dict(zone=2, act=0, x_pos=1500 - i, y_pos=800, rings=0, score=0) for i in range(701)]
+        _, frames, peak, _, _, _, components = self.evaluate_silently(FakeEnv(states), 700)
+        self.assertEqual((frames, peak), (700, 1500))
+        self.assertEqual(components["levels_cleared"], 0)
+        self.assertEqual(components["distance"], 3000)
+        old = self.evaluate_silently(FakeEnv(states), 700, allow_backtracking=False)
+        self.assertEqual(old[1], 501)
+        other = self.evaluate_silently(FakeEnv([dict(v, zone=0) for v in states]), 700)
+        self.assertEqual(other[1], 501)
+
+    def test_marble_vertical_traversal_and_repeated_loop(self):
+        states = [dict(zone=2, act=1, x_pos=900, y_pos=300 + i, rings=1, score=0) for i in range(700)]
+        result = self.evaluate_silently(FakeEnv(states * 3), 2000)
+        self.assertGreater(result[1], 700)
+        self.assertLess(result[1], 1201)
+        self.assertIn("stuck", result[3])
+        self.assertEqual(result[2], 900)
+
+    def test_marble_jump_against_a_wall_still_stops(self):
+        states = [dict(zone=2, act=2, x_pos=810, y_pos=600 + i % 100, rings=1, score=0) for i in range(700)]
+        result = self.evaluate_silently(FakeEnv(states), 700)
+        self.assertEqual(result[1], 501)
+
     def test_reports_timeout_when_max_frames_reached(self):
         states = [
             {"x_pos": 1, "y_pos": 100, "rings": 0, "score": 0},
